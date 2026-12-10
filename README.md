@@ -185,6 +185,12 @@ docker compose -f docker-compose.plus.yml up -d --build
 
 ---
 
+### Integração opcional com GLPI
+
+O plugin GLPI consulta o inventário do RustDesk Plus com uma credencial própria,
+vinculada a um único tenant. Consulte o [guia da integração](docs/INTEGRACAO-GLPI.md)
+para configurar e validar a API em uma instalação nova.
+
 ## Primeiro Acesso — Setup
 
 Ao abrir o painel pela primeira vez, um wizard guiado solicita:
