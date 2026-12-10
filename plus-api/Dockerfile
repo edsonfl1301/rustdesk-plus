@@ -1,10 +1,11 @@
-FROM rust:1-slim-bookworm AS api-builder
+# SQLx 0.7 depends on type inference that changed in Rust 1.100.
+FROM rust:1.96.0-slim-bookworm AS api-builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY plus-api/Cargo.toml plus-api/Cargo.lock* ./
 COPY plus-api/src ./src
 COPY plus-api/migrations ./migrations
-RUN cargo build --release
+RUN cargo build --locked --release
 
 FROM golang:1.24-bookworm
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
