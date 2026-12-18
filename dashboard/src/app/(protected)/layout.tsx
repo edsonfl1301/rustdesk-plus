@@ -11,6 +11,8 @@ const navItems = [
     icon: <svg viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M9.293 2.293a1 1 0 0 1 1.414 0l7 7A1 1 0 0 1 17 11h-1v6a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-3a1 1 0 0 0-1-1H9a1 1 0 0 0-1 1v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-6H3a1 1 0 0 1-.707-1.707l7-7Z" clipRule="evenodd" /></svg> },
   { href: "/devices", label: "Dispositivos",
     icon: <svg viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M2 4.25A2.25 2.25 0 0 1 4.25 2h11.5A2.25 2.25 0 0 1 18 4.25v8.5A2.25 2.25 0 0 1 15.75 15h-3.105a3.501 3.501 0 0 1 1.1 1.677A.75.75 0 0 1 13 17.5H7a.75.75 0 0 1-.745-.823A3.501 3.501 0 0 1 7.355 15H4.25A2.25 2.25 0 0 1 2 12.75v-8.5Z" clipRule="evenodd" /></svg> },
+  { href: "/web-connect", label: "Acesso Web",
+    icon: <svg viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM4.332 8.027a6.012 6.012 0 0 1 1.912-2.706C6.512 5.73 6.974 6 7.5 6A1.5 1.5 0 0 1 9 7.5V8a2 2 0 0 0 4 0 2 2 0 0 1 1.523-1.943A5.977 5.977 0 0 1 16 10c0 .34-.028.675-.083 1H15a2 2 0 0 0-2 2v2.197A5.973 5.973 0 0 1 10 16v-2a2 2 0 0 0-2-2 2 2 0 0 1-2-2 2 2 0 0 0-1.668-1.973Z" clipRule="evenodd" /></svg> },
   { href: "/audit", label: "Auditoria",
     icon: <svg viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M10 1.5a1 1 0 0 1 .447.106l6 3A1 1 0 0 1 17 5.5V10c0 4.1-2.512 7.132-6.553 8.394a1.5 1.5 0 0 1-.894 0C5.512 17.132 3 14.1 3 10V5.5a1 1 0 0 1 .553-.894l6-3A1 1 0 0 1 10 1.5Zm3.03 6.47a.75.75 0 0 0-1.06-1.06L9 9.878 8.03 8.91a.75.75 0 0 0-1.06 1.06l1.5 1.5a.75.75 0 0 0 1.06 0l3.5-3.5Z" clipRule="evenodd" /></svg> },
   { href: "/terminal", label: "Terminal",
@@ -110,10 +112,15 @@ export default function ProtectedLayout({ children }: { children: React.ReactNod
       : superAdminNavItems
     : navItems;
   // Esconde Terminal e Scripts quando o agente está desligado (AGENT_ENABLED=false)
+  // Esconde Acesso Web para contas somente leitura (viewer)
   const agentHrefs = ["/terminal", "/scripts"];
+  const roleFilteredItems =
+    user?.role === "viewer"
+      ? allNavItems.filter((n) => n.href !== "/web-connect")
+      : allNavItems;
   const visibleNavItems = agentEnabled
-    ? allNavItems
-    : allNavItems.filter((n) => !agentHrefs.includes(n.href));
+    ? roleFilteredItems
+    : roleFilteredItems.filter((n) => !agentHrefs.includes(n.href));
 
   return (
     <div className="flex h-screen bg-slate-50 overflow-hidden">
