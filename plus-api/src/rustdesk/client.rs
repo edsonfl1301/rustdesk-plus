@@ -217,14 +217,109 @@ async fn recv_next_non_kx_timeout(
     }
 }
 
-pub async fn connect_via_relay(
+pub struct PendingLoginSession {
+    pub stream: FramedStream,
+    pub hash: proto::Hash,
+    pub peer_id: String,
+    pub secured: bool,
+    pub kx_version: u32,
+}
+
+pub enum LoginOutcome {
+    Success(RustDeskSession),
+    AuthRequired(String),
+    Error(String),
+}
+
+fn is_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("wrong")
+        || lower.contains("verification")
+        || lower.contains("2fa")
+        || lower.contains("senha")
+        || lower.contains("empty")
+}
+
+impl PendingLoginSession {
+    pub async fn attempt_login(
+        mut self,
+        password: &str,
+        operator_name: &str,
+    ) -> Result<(LoginOutcome, Option<PendingLoginSession>)> {
+        let pw_hash = hash_password(password, &self.hash.salt, &self.hash.challenge);
+        let login = proto::Message {
+            union: Some(message::Union::LoginRequest(LoginRequest {
+                username: self.peer_id.clone(),
+                password: pw_hash,
+                my_id: "rdplusweb".to_string(),
+                my_name: operator_name.to_string(),
+                my_platform: "Linux".to_string(),
+                version: CLIENT_VERSION.to_string(),
+                session_id: rand::random::<u64>(),
+                option: Some(OptionMessage {
+                    image_quality: proto::ImageQuality::Balanced.into(),
+                    supported_decoding: Some(SupportedDecoding {
+                        ability_vp9: 1,
+                        ability_vp8: 1,
+                        prefer: PreferCodec::Vp9.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        self.stream.send_proto(&login).await?;
+
+        loop {
+            let msg = timeout(HANDSHAKE_TIMEOUT, self.stream.recv_message())
+                .await
+                .context("timed out waiting for LoginResponse")??
+                .ok_or_else(|| anyhow!("peer closed connection during login"))?;
+            match msg.union {
+                Some(message::Union::Hash(new_hash)) => {
+                    self.hash = new_hash;
+                }
+                Some(message::Union::LoginResponse(lr)) => match lr.union {
+                    Some(login_response::Union::PeerInfo(pi)) => {
+                        let secured = self.secured;
+                        let kx_version = self.kx_version;
+                        return Ok((
+                            LoginOutcome::Success(RustDeskSession {
+                                stream: self.stream,
+                                peer_info: pi,
+                                secured,
+                                kx_version,
+                            }),
+                            None,
+                        ));
+                    }
+                    Some(login_response::Union::Error(e)) => {
+                        if is_auth_error(&e) {
+                            return Ok((LoginOutcome::AuthRequired(e), Some(self)));
+                        }
+                        return Ok((LoginOutcome::Error(e), None));
+                    }
+                    None => {
+                        return Ok((
+                            LoginOutcome::Error("empty LoginResponse from peer".to_string()),
+                            None,
+                        ));
+                    }
+                },
+                _ => continue,
+            }
+        }
+    }
+}
+
+pub async fn open_relay_and_handshake(
     hbbs_addr: &str,
     hbbr_addr: &str,
     server_key_b64: &str,
     peer_id: &str,
-    password: &str,
-    operator_name: &str,
-) -> Result<RustDeskSession> {
+) -> Result<PendingLoginSession> {
     let server_pk = parse_server_pubkey(server_key_b64)?;
 
     // 1. PunchHoleRequest (force_relay = true) to hbbs with up to 3 attempts
@@ -339,7 +434,7 @@ pub async fn connect_via_relay(
     // 4. Verify peer SignedId and negotiate NaCl encryption
     let kx_version = secure_peer_connection(&mut relay, &server_pk, peer_id, &signed_id_pk).await?;
 
-    // 5. Wait for Hash challenge, then send LoginRequest
+    // 5. Wait for Hash challenge
     let hash = loop {
         let msg = timeout(HANDSHAKE_TIMEOUT, relay.recv_message())
             .await
@@ -356,54 +451,32 @@ pub async fn connect_via_relay(
         }
     };
 
-    let pw_hash = hash_password(password, &hash.salt, &hash.challenge);
-    let login = proto::Message {
-        union: Some(message::Union::LoginRequest(LoginRequest {
-            username: peer_id.to_string(),
-            password: pw_hash,
-            my_id: "rdplusweb".to_string(),
-            my_name: operator_name.to_string(),
-            my_platform: "Linux".to_string(),
-            version: CLIENT_VERSION.to_string(),
-            session_id: rand::random::<u64>(),
-            option: Some(OptionMessage {
-                image_quality: proto::ImageQuality::Balanced.into(),
-                supported_decoding: Some(SupportedDecoding {
-                    ability_vp9: 1,
-                    ability_vp8: 1,
-                    prefer: PreferCodec::Vp9.into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })),
-    };
-    relay.send_proto(&login).await?;
-
-    // 6. Wait for LoginResponse -> PeerInfo
-    let peer_info = loop {
-        let msg = timeout(HANDSHAKE_TIMEOUT, relay.recv_message())
-            .await
-            .context("timed out waiting for LoginResponse")??
-            .ok_or_else(|| anyhow!("peer closed connection during login"))?;
-        match msg.union {
-            Some(message::Union::LoginResponse(lr)) => match lr.union {
-                Some(login_response::Union::PeerInfo(pi)) => break pi,
-                Some(login_response::Union::Error(e)) => bail!("Login failed: {e}"),
-                None => bail!("empty LoginResponse from peer"),
-            },
-            _ => continue,
-        }
-    };
-
     let secured = relay.is_secured();
-    Ok(RustDeskSession {
+    Ok(PendingLoginSession {
         stream: relay,
-        peer_info,
+        hash,
+        peer_id: peer_id.to_string(),
         secured,
         kx_version,
     })
+}
+
+pub async fn connect_via_relay(
+    hbbs_addr: &str,
+    hbbr_addr: &str,
+    server_key_b64: &str,
+    peer_id: &str,
+    password: &str,
+    operator_name: &str,
+) -> Result<RustDeskSession> {
+    let pending = open_relay_and_handshake(hbbs_addr, hbbr_addr, server_key_b64, peer_id).await?;
+    let (outcome, _) = pending.attempt_login(password, operator_name).await?;
+    match outcome {
+        LoginOutcome::Success(session) => Ok(session),
+        LoginOutcome::AuthRequired(msg) | LoginOutcome::Error(msg) => {
+            bail!("Login failed: {msg}")
+        }
+    }
 }
 
 async fn secure_peer_connection(

@@ -1,6 +1,7 @@
 pub mod client;
 pub mod codec;
 pub mod crypto;
+pub mod input;
 
 #[allow(clippy::all, dead_code)]
 pub mod proto {

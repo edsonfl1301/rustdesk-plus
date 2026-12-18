@@ -76,6 +76,13 @@ impl AuthUser {
         }
     }
 
+    pub fn require_remote_connect(&self) -> Result<(), AppError> {
+        match self.role.as_str() {
+            "super_admin" | "admin" | "operator" => Ok(()),
+            _ => Err(AppError::Forbidden),
+        }
+    }
+
     /// Retorna o tenant efetivo: usa override (header X-Tenant-Id) se super_admin,
     /// senão usa o tenant do próprio token.
     pub fn effective_tenant(&self, override_tid: Option<Uuid>) -> Result<Uuid, AppError> {
@@ -114,5 +121,33 @@ where
             role: data.claims.role,
             tenant_id: data.claims.tid,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_with_role(role: &str) -> AuthUser {
+        AuthUser {
+            id: Uuid::new_v4(),
+            role: role.to_string(),
+            tenant_id: Some(Uuid::new_v4()),
+        }
+    }
+
+    #[test]
+    fn remote_connect_rbac_allows_operators_and_blocks_viewers() {
+        assert!(user_with_role("super_admin").require_remote_connect().is_ok());
+        assert!(user_with_role("admin").require_remote_connect().is_ok());
+        assert!(user_with_role("operator").require_remote_connect().is_ok());
+        assert!(matches!(
+            user_with_role("viewer").require_remote_connect(),
+            Err(AppError::Forbidden)
+        ));
+        assert!(matches!(
+            user_with_role("guest").require_remote_connect(),
+            Err(AppError::Forbidden)
+        ));
     }
 }

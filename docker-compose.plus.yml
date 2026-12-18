@@ -64,6 +64,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-change-me-before-production}
       BIND_ADDR: 0.0.0.0:21114
       HBBS_PRESENCE_ADDR: hbbs:21115
+      HBBS_ADDR: hbbs:21116
+      HBBR_ADDR: hbbr:21117
       RUSTDESK_KEY_PATH: /rustdesk-data/id_ed25519.pub
       DEPLOYMENT_HOST_PATH: /deployment/public_host
       INSTALLER_PATH: /generated/rustdesk-installer.exe
