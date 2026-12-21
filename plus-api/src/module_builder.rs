@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{config::ServerConfig, installer::INSTALLER_BUILD, pe_icon};
 
-pub const MODULE_BUILD: &str = "2";
+pub const MODULE_BUILD: &str = "3";
 
 pub struct ModuleBuildSpec<'a> {
     pub server: &'a ServerConfig,

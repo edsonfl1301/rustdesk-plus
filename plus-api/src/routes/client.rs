@@ -182,6 +182,36 @@ async fn heartbeat(
     heartbeat_inner(&state, addr, &headers, q.tid, body).await
 }
 
+/// Promotes a QuickSupport/Host placeholder row (`mod-*` or `host-*`) to the
+/// real RustDesk device UUID so heartbeat/sysinfo updates never fail with 23505.
+async fn promote_module_placeholder(
+    db: &sqlx::PgPool,
+    tenant_id: Uuid,
+    rustdesk_id: &str,
+    real_uuid: &str,
+) {
+    let _ = sqlx::query(
+        r#"UPDATE devices
+           SET uuid = $2
+           WHERE tenant_id = $3 AND rustdesk_id = $1 AND uuid LIKE 'mod-%'
+             AND NOT EXISTS (SELECT 1 FROM devices WHERE tenant_id = $3 AND uuid = $2)"#,
+    )
+    .bind(rustdesk_id)
+    .bind(real_uuid)
+    .bind(tenant_id)
+    .execute(db)
+    .await;
+
+    let _ = sqlx::query(
+        "DELETE FROM devices WHERE rustdesk_id = $1 AND uuid != $2 AND (uuid LIKE 'host-%' OR uuid LIKE 'mod-%') AND tenant_id = $3",
+    )
+    .bind(rustdesk_id)
+    .bind(real_uuid)
+    .bind(tenant_id)
+    .execute(db)
+    .await;
+}
+
 async fn heartbeat_inner(
     state: &AppState,
     addr: SocketAddr,
@@ -198,16 +228,7 @@ async fn heartbeat_inner(
     };
     let ip = extract_ip(addr, headers);
 
-    // Remove placeholder criado pelo agente com o mesmo rustdesk_id mas UUID diferente
-    sqlx::query(
-        "DELETE FROM devices WHERE rustdesk_id = $1 AND uuid != $2 AND uuid LIKE 'host-%' AND tenant_id = $3",
-    )
-    .bind(&body.id)
-    .bind(&body.uuid)
-    .bind(tenant_id)
-    .execute(&state.db)
-    .await
-    .ok();
+    promote_module_placeholder(&state.db, tenant_id, &body.id, &body.uuid).await;
 
     sqlx::query(
         r#"
@@ -294,15 +315,7 @@ async fn sysinfo_inner(
     };
     let ip = extract_ip(addr, headers);
 
-    sqlx::query(
-        "DELETE FROM devices WHERE rustdesk_id = $1 AND uuid != $2 AND uuid LIKE 'host-%' AND tenant_id = $3",
-    )
-    .bind(&body.id)
-    .bind(&body.uuid)
-    .bind(tenant_id)
-    .execute(&state.db)
-    .await
-    .ok();
+    promote_module_placeholder(&state.db, tenant_id, &body.id, &body.uuid).await;
 
     sqlx::query(
         r#"

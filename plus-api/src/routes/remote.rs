@@ -432,36 +432,107 @@ impl<'a> FileTransferCtx<'a> {
     }
 }
 
-async fn wait_for_auth_submit(socket: &mut WebSocket) -> Option<String> {
+enum AuthWaitResult {
+    Password(String),
+    AcceptedByPeer(RustDeskSession),
+    Rejected(String),
+    Cancelled,
+}
+
+async fn recv_pending_peer(
+    pending: &mut Option<PendingLoginSession>,
+) -> anyhow::Result<Option<proto::Message>> {
+    match pending.as_mut() {
+        Some(p) => p.stream.recv_message().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_for_auth_or_peer_accept(
+    socket: &mut WebSocket,
+    pending: &mut Option<PendingLoginSession>,
+) -> AuthWaitResult {
     let fut = async {
         loop {
-            match socket.recv().await {
-                Some(Ok(WsMessage::Text(text))) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        match val.get("type").and_then(|v| v.as_str()) {
-                            Some("auth_submit") => {
-                                return val
-                                    .get("password")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
+            tokio::select! {
+                ws_res = socket.recv() => {
+                    match ws_res {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                                match val.get("type").and_then(|v| v.as_str()) {
+                                    Some("auth_submit") => {
+                                        if let Some(pwd) = val
+                                            .get("password")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string())
+                                        {
+                                            return AuthWaitResult::Password(pwd);
+                                        }
+                                    }
+                                    Some("ping") => {
+                                        let _ = send_json(socket, json!({ "type": "pong" })).await;
+                                    }
+                                    Some("disconnect") => return AuthWaitResult::Cancelled,
+                                    _ => {}
+                                }
                             }
-                            Some("ping") => {
-                                let _ = send_json(socket, json!({ "type": "pong" })).await;
+                        }
+                        Some(Ok(WsMessage::Ping(p))) => {
+                            let _ = socket.send(WsMessage::Pong(p)).await;
+                        }
+                        Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                            return AuthWaitResult::Cancelled;
+                        }
+                        _ => {}
+                    }
+                }
+                peer_res = recv_pending_peer(pending) => {
+                    match peer_res {
+                        Ok(Some(msg)) => match msg.union {
+                            Some(message::Union::Hash(h)) => {
+                                if let Some(p) = pending.as_mut() {
+                                    p.hash = h;
+                                }
                             }
-                            Some("disconnect") => return None,
+                            Some(message::Union::LoginResponse(lr)) => match lr.union {
+                                Some(proto::login_response::Union::PeerInfo(pi)) => {
+                                    if let Some(p) = pending.take() {
+                                        return AuthWaitResult::AcceptedByPeer(RustDeskSession {
+                                            stream: p.stream,
+                                            peer_info: pi,
+                                            secured: p.secured,
+                                            kx_version: p.kx_version,
+                                        });
+                                    }
+                                }
+                                Some(proto::login_response::Union::Error(e)) => {
+                                    return AuthWaitResult::Rejected(e);
+                                }
+                                None => {}
+                            },
+                            Some(message::Union::Misc(m)) => {
+                                if let Some(misc::Union::CloseReason(r)) = m.union {
+                                    let reason = if r.is_empty() {
+                                        "Conexão recusada pelo host remoto.".to_string()
+                                    } else {
+                                        r
+                                    };
+                                    return AuthWaitResult::Rejected(reason);
+                                }
+                            }
                             _ => {}
+                        },
+                        Ok(None) | Err(_) => {
+                            *pending = None;
                         }
                     }
                 }
-                Some(Ok(WsMessage::Ping(p))) => {
-                    let _ = socket.send(WsMessage::Pong(p)).await;
-                }
-                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return None,
-                _ => {}
             }
         }
     };
-    timeout(AUTH_PROMPT_TIMEOUT, fut).await.ok().flatten()
+    timeout(AUTH_PROMPT_TIMEOUT, fut)
+        .await
+        .unwrap_or(AuthWaitResult::Cancelled)
 }
 
 async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: AppState) {
@@ -574,11 +645,20 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                         break;
                     }
                     Err(e) => {
-                        tracing::warn!("peer stream error: {e:#}");
-                        let _ = send_json(
-                            &mut socket,
-                            json!({ "type": "status", "state": "error", "message": e.to_string() }),
-                        ).await;
+                        let msg = e.to_string();
+                        if msg.contains("unexpected EOF with ") {
+                            tracing::debug!("peer closed connection mid-frame: {e:#}");
+                            let _ = send_json(
+                                &mut socket,
+                                json!({ "type": "status", "state": "closed", "message": "Conexão encerrada pelo host remoto." }),
+                            ).await;
+                        } else {
+                            tracing::warn!("peer stream error: {e:#}");
+                            let _ = send_json(
+                                &mut socket,
+                                json!({ "type": "status", "state": "error", "message": msg }),
+                            ).await;
+                        }
                         break;
                     }
                 }
@@ -669,7 +749,9 @@ async fn run_auth_flow(
         None
     };
 
-    let mut prompt_reason = "Digite a senha de acesso remoto deste dispositivo.".to_string();
+    let mut prompt_reason =
+        "Digite a senha de acesso remoto ou aguarde o usuário clicar em Aceitar na tela remota."
+            .to_string();
 
     for _attempt in 0..4 {
         let password = match next_password.take() {
@@ -683,9 +765,13 @@ async fn run_auth_flow(
                 {
                     return Ok(None);
                 }
-                match wait_for_auth_submit(socket).await {
-                    Some(p) => p,
-                    None => return Ok(None),
+                match wait_for_auth_or_peer_accept(socket, &mut pending).await {
+                    AuthWaitResult::Password(p) => p,
+                    AuthWaitResult::AcceptedByPeer(session) => {
+                        return Ok(Some((session, String::new())));
+                    }
+                    AuthWaitResult::Rejected(reason) => anyhow::bail!(reason),
+                    AuthWaitResult::Cancelled => return Ok(None),
                 }
             }
         };
@@ -707,7 +793,9 @@ async fn run_auth_flow(
         match current.attempt_login(&password, operator_name).await {
             Ok((LoginOutcome::Success(session), _)) => return Ok(Some((session, password))),
             Ok((LoginOutcome::AuthRequired(reason), kept)) => {
-                prompt_reason = reason;
+                prompt_reason = format!(
+                    "{reason} — digite a senha ou aguarde o usuário clicar em Aceitar."
+                );
                 pending = kept;
             }
             Ok((LoginOutcome::Error(msg), _)) => anyhow::bail!(msg),

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -430,12 +431,21 @@ func startQuickSupportSession(hwnd uintptr) {
 	if qsPwd != "" {
 		fmt.Fprintf(&sb, "permanent-password = '%s'\n", qsPwd)
 	}
+	sb.WriteString("verification-method = 'use-both-passwords'\n")
+	sb.WriteString("approve-mode = ''\n")
 	if err := os.WriteFile(qsCfgPath, []byte(sb.String()), 0644); err != nil {
 		postErr("Falha ao gravar configuração: " + err.Error())
 		return
 	}
 
 	rustdeskExe = exePath
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		optCmd := exec.CommandContext(ctx, exePath, "--option", "verification-method", "use-both-passwords")
+		optCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = optCmd.Run()
+		cancel()
+	}
 	if qsPwd != "" {
 		setRustDeskPasswordQuick(exePath, qsPwd)
 	}
