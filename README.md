@@ -30,6 +30,7 @@ O RustDesk Plus é uma solução self-hosted multi-tenant que combina:
 - **Multi-tenancy** — cada cliente enxerga apenas seus próprios dispositivos, usuários e configurações
 - **API de gerenciamento** (`plus-api`) — backend Rust/Axum com isolamento por tenant
 - **Dashboard web** — interface Next.js 15 com painel separado para super admin e para cada cliente
+- **Acesso Remoto Web** — controle completo pelo navegador (WebCodecs VP9/VP8/H.264, áudio Opus, chat, transferência de arquivos e gravação `.webm`) sem instalar o cliente RustDesk na máquina do operador
 - **Agente Windows** — processo leve em Go que mantém conexão WebSocket permanente com o servidor
 - **Instalador `.exe` por cliente** — gerado automaticamente com senha exclusiva por tenant
 
@@ -47,6 +48,7 @@ O RustDesk Plus é uma solução self-hosted multi-tenant que combina:
 | **Auto-registro de dispositivos** | PCs aparecem no painel automaticamente ao conectar ao servidor |
 | **Auto-filial por IP** | Dispositivos na mesma rede herdam a filial automaticamente (por tenant) |
 | **Dashboard em tempo real** | Stats por cliente: dispositivos, online/offline, filiais, usuários |
+| **Acesso Remoto Web** | Controle remoto direto no navegador via bridge segura (NaCl E2E), com multi-monitor, clipboard, áudio Opus, chat, arquivos e gravação `.webm` |
 | **Auditoria de conexões** | Origem, destino, IP, tipo, operador do painel, início, fim e duração real da sessão |
 | **3 modos de visualização** | Grid / Lista / Compacto na página de Dispositivos |
 | **Tags coloridas** | Tags ilimitadas por tenant para organizar e filtrar dispositivos |
