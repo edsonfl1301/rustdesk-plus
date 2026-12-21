@@ -123,26 +123,50 @@ pub fn build_key_event(
     seq: Option<&str>,
     modifiers: &[String],
 ) -> Result<Message> {
-    let union = if let Some(name) = control_key {
+    let mapped_mods = map_modifiers(modifiers);
+    let has_hotkey_mod = mapped_mods.iter().any(|m| {
+        matches!(
+            ControlKey::try_from(*m),
+            Ok(ControlKey::Control
+                | ControlKey::RControl
+                | ControlKey::Alt
+                | ControlKey::RAlt
+                | ControlKey::Meta
+                | ControlKey::RWin)
+        )
+    });
+
+    let (union, ev_down, ev_press) = if let Some(name) = control_key {
         let Some(ck) = map_control_key(name) else {
             bail!("unsupported control key: {name}");
         };
-        key_event::Union::ControlKey(ck.into())
+        if matches!(ck, ControlKey::CtrlAltDel | ControlKey::LockScreen) {
+            // Function keys must fire ONCE in Legacy mode (press=true calls handle_key twice).
+            (key_event::Union::ControlKey(ck.into()), true, false)
+        } else {
+            (key_event::Union::ControlKey(ck.into()), down, press)
+        }
     } else if let Some(cp) = unicode {
-        key_event::Union::Unicode(cp)
+        if has_hotkey_mod {
+            // Hotkeys like Ctrl+C / Win+R expect Chr with press=true in Legacy mode.
+            (key_event::Union::Chr(cp), false, true)
+        } else {
+            // Printable Unicode runs regardless of `down`, so send down=true, press=false to avoid double typing.
+            (key_event::Union::Unicode(cp), true, false)
+        }
     } else if let Some(text) = seq {
-        key_event::Union::Seq(text.to_string())
+        (key_event::Union::Seq(text.to_string()), true, false)
     } else {
         bail!("key event must include control_key, unicode, or seq");
     };
 
     Ok(Message {
         union: Some(message::Union::KeyEvent(KeyEvent {
-            down,
-            press,
+            down: ev_down,
+            press: ev_press,
             union: Some(union),
-            modifiers: map_modifiers(modifiers),
-            mode: KeyboardMode::Translate.into(),
+            modifiers: mapped_mods,
+            mode: KeyboardMode::Legacy.into(),
         })),
     })
 }
@@ -150,11 +174,11 @@ pub fn build_key_event(
 pub fn build_ctrl_alt_del() -> Message {
     Message {
         union: Some(message::Union::KeyEvent(KeyEvent {
-            down: false,
-            press: true,
+            down: true,
+            press: false,
             union: Some(key_event::Union::ControlKey(ControlKey::CtrlAltDel.into())),
             modifiers: Vec::new(),
-            mode: KeyboardMode::Translate.into(),
+            mode: KeyboardMode::Legacy.into(),
         })),
     }
 }
@@ -162,11 +186,11 @@ pub fn build_ctrl_alt_del() -> Message {
 pub fn build_lock_screen() -> Message {
     Message {
         union: Some(message::Union::KeyEvent(KeyEvent {
-            down: false,
-            press: true,
+            down: true,
+            press: false,
             union: Some(key_event::Union::ControlKey(ControlKey::LockScreen.into())),
             modifiers: Vec::new(),
-            mode: KeyboardMode::Translate.into(),
+            mode: KeyboardMode::Legacy.into(),
         })),
     }
 }
@@ -516,6 +540,8 @@ mod tests {
         match enter.union {
             Some(message::Union::KeyEvent(k)) => {
                 assert!(k.down);
+                assert!(!k.press);
+                assert_eq!(k.mode, KeyboardMode::Legacy as i32);
                 assert_eq!(
                     k.union,
                     Some(key_event::Union::ControlKey(ControlKey::Return as i32))
@@ -527,20 +553,50 @@ mod tests {
         let cedilla = build_key_event(false, true, None, Some('ç' as u32), None, &[]).unwrap();
         match cedilla.union {
             Some(message::Union::KeyEvent(k)) => {
-                assert!(k.press);
+                assert!(k.down);
+                assert!(!k.press);
+                assert_eq!(k.mode, KeyboardMode::Legacy as i32);
                 assert_eq!(k.union, Some(key_event::Union::Unicode('ç' as u32)));
             }
             _ => panic!("expected KeyEvent"),
         }
 
+        let copy =
+            build_key_event(false, true, None, Some('c' as u32), None, &["Control".into()])
+                .unwrap();
+        match copy.union {
+            Some(message::Union::KeyEvent(k)) => {
+                assert!(k.press);
+                assert_eq!(k.mode, KeyboardMode::Legacy as i32);
+                assert_eq!(k.union, Some(key_event::Union::Chr('c' as u32)));
+            }
+            _ => panic!("expected hotkey KeyEvent"),
+        }
+
         match build_ctrl_alt_del().union {
             Some(message::Union::KeyEvent(k)) => {
+                assert!(k.down);
+                assert!(!k.press);
+                assert_eq!(k.mode, KeyboardMode::Legacy as i32);
                 assert_eq!(
                     k.union,
                     Some(key_event::Union::ControlKey(ControlKey::CtrlAltDel as i32))
                 );
             }
             _ => panic!("expected CtrlAltDel KeyEvent"),
+        }
+
+        match build_lock_screen().union {
+            Some(message::Union::KeyEvent(k)) => {
+                assert!(k.down);
+                assert!(!k.press);
+                assert_eq!(k.mode, KeyboardMode::Legacy as i32);
+                assert_eq!(
+                    k.union,
+                    Some(key_event::Union::ControlKey(ControlKey::LockScreen as i32))
+                );
+            }
+            _ => panic!("expected LockScreen KeyEvent"),
         }
     }
 

@@ -186,6 +186,8 @@ export function RemoteViewer({
   const [clipboardModalOpen, setClipboardModalOpen] = useState(false);
   const [clipboardDraft, setClipboardDraft] = useState("");
   const [remoteClipboardToast, setRemoteClipboardToast] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<string | null>(null);
+  const actionToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [attemptCounter, setAttemptCounter] = useState(0);
 
   // Fase 6: Audio, Recording, Chat, File Transfer
@@ -888,10 +890,31 @@ export function RemoteViewer({
     setTimeout(() => requestDir(currentPathRef.current), 300);
   }
 
+  function showActionToast(message: string) {
+    if (actionToastTimerRef.current) {
+      clearTimeout(actionToastTimerRef.current);
+    }
+    setActionToast(message);
+    actionToastTimerRef.current = setTimeout(() => {
+      setActionToast(null);
+      actionToastTimerRef.current = null;
+    }, 3000);
+  }
+
+  function triggerCtrlAltDel() {
+    clientRef.current?.sendCtrlAltDel();
+    if (peerRef.current && !peerRef.current.sas_enabled) {
+      showActionToast("Ctrl + Alt + Del enviado (requer RustDesk rodando como serviço no Windows).");
+    } else {
+      showActionToast("Comando Ctrl + Alt + Del enviado.");
+    }
+  }
+
   function handleDisconnect() {
     if (isRecording) stopRecording();
     audioRef.current?.disable();
     setAudioEnabled(false);
+    setActiveDrawer(null);
     clientRef.current?.disconnect();
     setSessionState("closed");
     setStatusMessage("Sessão encerrada pelo operador.");
@@ -1109,7 +1132,7 @@ export function RemoteViewer({
               <div className="absolute right-0 mt-1.5 w-56 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-2 z-50 space-y-1 text-xs">
                 <button
                   onClick={() => {
-                    clientRef.current?.sendCtrlAltDel();
+                    triggerCtrlAltDel();
                     setOpenMenu(null);
                   }}
                   className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-800"
@@ -1119,6 +1142,7 @@ export function RemoteViewer({
                 <button
                   onClick={() => {
                     clientRef.current?.sendLockScreen();
+                    showActionToast("Comando de bloqueio enviado.");
                     setOpenMenu(null);
                   }}
                   className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-800"
@@ -1343,7 +1367,7 @@ export function RemoteViewer({
             </p>
             <div className="flex items-center justify-center gap-2">
               <button
-                onClick={() => clientRef.current?.sendCtrlAltDel()}
+                onClick={() => triggerCtrlAltDel()}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30"
               >
                 Enviar Ctrl+Alt+Del
@@ -1454,6 +1478,13 @@ export function RemoteViewer({
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {/* Action feedback toast */}
+        {actionToast && (
+          <div className="absolute bottom-4 left-4 max-w-sm bg-slate-900/95 border border-emerald-500/40 rounded-xl px-4 py-2.5 shadow-2xl text-xs text-emerald-200 z-40">
+            {actionToast}
           </div>
         )}
 

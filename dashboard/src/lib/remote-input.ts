@@ -143,13 +143,13 @@ export function mapKeyboardEventToCommand(
     if (!down) return null;
     const codePoint = e.key.codePointAt(0);
     if (codePoint === undefined) return null;
-    const comboMods = e.ctrlKey || e.altKey || e.metaKey ? modifiers : [];
+    const isHotkeyCombo = e.ctrlKey || e.altKey || e.metaKey;
     return {
       type: "key",
-      down: false,
-      press: true,
+      down: !isHotkeyCombo,
+      press: isHotkeyCombo,
       unicode: codePoint,
-      modifiers: comboMods,
+      modifiers: isHotkeyCombo ? modifiers : [],
     };
   }
 
