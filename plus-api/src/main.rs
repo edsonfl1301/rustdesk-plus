@@ -58,6 +58,7 @@ async fn main() {
         .route("/health", get(health))
         .merge(routes::admin::router())
         .merge(routes::audit::router())
+        .merge(routes::remote::router())
         .merge(routes::scripts::router())
         .merge(routes::client::router())
         .merge(routes::agent::router())

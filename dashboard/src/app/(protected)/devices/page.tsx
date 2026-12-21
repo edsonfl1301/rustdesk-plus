@@ -5,8 +5,10 @@ import {
   listBranches, listDevices, setDeviceBranch, toggleFavorite,
   deleteDevice, restoreDevice, purgeDevice, patchDevice, listTags, listDeviceTags, addDeviceTag, removeDeviceTag,
   getAllDeviceTags, getServerConfig, registerConnectionLaunch,
+  canUseWebRemote, getActiveTenantId,
   type Branch, type Device, type Tag, type DeviceTagRow,
 } from "@/lib/api";
+import { getStoredUser } from "@/lib/auth";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -26,6 +28,16 @@ async function connectDevice(deviceId: string, rustdeskId: string, password?: st
   }
   // IDs não numéricos (agent:HOSTNAME) são placeholders temporários.
   // O RustDesk substituirá automaticamente quando enviar o heartbeat.
+}
+
+function openWebSession(device: Device) {
+  if (!isNumericId(device.rustdesk_id)) return;
+  const qs = new URLSearchParams();
+  qs.set("deviceId", device.id);
+  qs.set("name", device.alias || device.hostname || device.rustdesk_id);
+  const tid = getActiveTenantId();
+  if (tid) qs.set("tid", tid);
+  window.open(`/session?${qs.toString()}`, "_blank", "noopener,noreferrer");
 }
 
 function fmtOnlineSince(since: string | null) {
@@ -114,9 +126,9 @@ function CopyBtn({ text }: { text: string }) {
 // ── Modal de detalhes ─────────────────────────────────────────────────────────
 
 function DeviceModal({
-  device, branches, password, onClose, onRefresh,
+  device, branches, password, canConnectWeb, onClose, onRefresh,
 }: {
-  device: Device; branches: Branch[]; password: string; onClose: () => void; onRefresh: () => void;
+  device: Device; branches: Branch[]; password: string; canConnectWeb: boolean; onClose: () => void; onRefresh: () => void;
 }) {
   const [alias, setAlias] = useState(device.alias ?? "");
   const [description, setDescription] = useState(device.description ?? "");
@@ -328,6 +340,16 @@ function DeviceModal({
           >
             {isNumericId(device.rustdesk_id) ? "Conectar" : "Aguardando..."}
           </button>
+          {canConnectWeb && (
+            <button
+              onClick={() => openWebSession(device)}
+              disabled={!isNumericId(device.rustdesk_id)}
+              title="Conectar diretamente no navegador"
+              className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Web
+            </button>
+          )}
           <button
             onClick={onSave}
             disabled={saving}
@@ -354,9 +376,9 @@ function DeviceModal({
 // ── Card ─────────────────────────────────────────────────────────────────────
 
 function DeviceCard({
-  device, branches, tags, password, onRefresh, onClick,
+  device, branches, tags, password, canConnectWeb, onRefresh, onClick,
 }: {
-  device: Device; branches: Branch[]; tags: Tag[]; password: string; onRefresh: () => void; onClick: () => void;
+  device: Device; branches: Branch[]; tags: Tag[]; password: string; canConnectWeb: boolean; onRefresh: () => void; onClick: () => void;
 }) {
   async function onToggleFav(e: React.MouseEvent) {
     e.stopPropagation();
@@ -453,6 +475,16 @@ function DeviceCard({
         >
           {isNumericId(device.rustdesk_id) ? "Conectar" : "Aguardando..."}
         </button>
+        {canConnectWeb && (
+          <button
+            onClick={(e) => { e.stopPropagation(); openWebSession(device); }}
+            disabled={!isNumericId(device.rustdesk_id)}
+            title="Conectar no navegador"
+            className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl px-2.5 py-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Web
+          </button>
+        )}
         <button
           onClick={onDelete}
           className="p-2 rounded-xl border border-slate-200 text-slate-300 hover:text-red-500 hover:border-red-200 hover:bg-red-50 transition-colors"
@@ -543,6 +575,7 @@ export default function DevicesPage() {
   const [error, setError] = useState<string | null>(null);
   const [rdPassword, setRdPassword] = useState("");
   const [showTrash, setShowTrash] = useState(false);
+  const canConnectWeb = canUseWebRemote(getStoredUser());
 
   async function load() {
     try {
@@ -605,6 +638,7 @@ export default function DevicesPage() {
           device={selected}
           branches={branches}
           password={rdPassword}
+          canConnectWeb={canConnectWeb}
           onClose={() => setSelected(null)}
           onRefresh={() => { load(); setSelected(null); }}
         />
@@ -724,7 +758,7 @@ export default function DevicesPage() {
             {viewMode === "grid" && (
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
                 {devices.map((d) => (
-                  <DeviceCard key={d.id} device={d} branches={branches} tags={deviceTagMap.get(d.id) ?? []} password={rdPassword} onRefresh={load} onClick={() => setSelected(d)} />
+                  <DeviceCard key={d.id} device={d} branches={branches} tags={deviceTagMap.get(d.id) ?? []} password={rdPassword} canConnectWeb={canConnectWeb} onRefresh={load} onClick={() => setSelected(d)} />
                 ))}
               </div>
             )}
@@ -767,14 +801,25 @@ export default function DevicesPage() {
                           </td>
                           <td className="px-4 py-2.5 text-xs text-slate-400">{fmtLastSeen(d.last_seen_at)}</td>
                           <td className="px-4 py-2.5">
-                            <button
-                              onClick={(e) => { e.stopPropagation(); connectDevice(d.id, d.rustdesk_id, rdPassword); }}
-                              disabled={!isNumericId(d.rustdesk_id)}
-                              title={!isNumericId(d.rustdesk_id) ? "Aguardando ID do RustDesk..." : undefined}
-                              className="text-xs text-blue-600 hover:underline disabled:text-slate-300 disabled:cursor-not-allowed"
-                            >
-                              {isNumericId(d.rustdesk_id) ? "Conectar" : "Aguardando..."}
-                            </button>
+                            <div className="flex items-center gap-2">
+                              <button
+                                onClick={(e) => { e.stopPropagation(); connectDevice(d.id, d.rustdesk_id, rdPassword); }}
+                                disabled={!isNumericId(d.rustdesk_id)}
+                                title={!isNumericId(d.rustdesk_id) ? "Aguardando ID do RustDesk..." : undefined}
+                                className="text-xs text-blue-600 hover:underline disabled:text-slate-300 disabled:cursor-not-allowed"
+                              >
+                                {isNumericId(d.rustdesk_id) ? "Conectar" : "Aguardando..."}
+                              </button>
+                              {canConnectWeb && isNumericId(d.rustdesk_id) && (
+                                <button
+                                  onClick={(e) => { e.stopPropagation(); openWebSession(d); }}
+                                  title="Conectar no navegador"
+                                  className="text-xs font-semibold text-emerald-600 hover:underline"
+                                >
+                                  Web
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );

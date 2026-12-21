@@ -1,9 +1,23 @@
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc::UnboundedSender, Mutex};
+use uuid::Uuid;
 
 pub type AgentTx = UnboundedSender<String>;
+
+#[derive(Debug, Clone)]
+pub struct RemoteTicket {
+    pub tenant_id: Uuid,
+    pub device_id: Option<Uuid>,
+    pub target_rustdesk_id: String,
+    pub target_uuid: String,
+    pub user_id: Uuid,
+    pub operator_name: String,
+    pub source_ip: Option<String>,
+    pub expires_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -11,6 +25,8 @@ pub struct AppState {
     /// "{tenant_id}:{device_uuid}" → WebSocket sender (comandos para o agente)
     pub agents: Arc<Mutex<HashMap<String, AgentTx>>>,
     pub installer_build: Arc<Mutex<()>>,
+    /// Single-use ephemeral tickets for `/ws/remote/ws?ticket=...`
+    pub remote_tickets: Arc<Mutex<HashMap<String, RemoteTicket>>>,
 }
 
 impl AppState {
@@ -19,6 +35,7 @@ impl AppState {
             db,
             agents: Arc::new(Mutex::new(HashMap::new())),
             installer_build: Arc::new(Mutex::new(())),
+            remote_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

@@ -638,3 +638,47 @@ export function brandingIconUrl(tenantId: string, version?: string) {
   const v = version ? `?v=${encodeURIComponent(version)}` : "";
   return `${API_URL}/api/branding/${tenantId}/icon.png${v}`;
 }
+
+// ── Acesso Remoto Web (bridge WebSocket no plus-api) ──────────────────────────
+
+export type WebSessionTicket = {
+  ticket: string;
+  ws_url: string;
+  device: {
+    id: string | null;
+    rustdesk_id: string;
+    hostname: string | null;
+    alias: string | null;
+  };
+  expires_in: number;
+};
+
+export function canUseWebRemote(user: User | null): boolean {
+  return (
+    !!user &&
+    (user.role === "super_admin" ||
+      user.role === "admin" ||
+      user.role === "operator")
+  );
+}
+
+export function buildWebSocketUrl(wsPath: string): string {
+  if (API_URL && /^https?:\/\//i.test(API_URL)) {
+    return API_URL.replace(/^http/i, "ws").replace(/\/+$/, "") + wsPath;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}${wsPath}`;
+}
+
+export async function createDeviceWebSession(deviceId: string) {
+  return request<WebSessionTicket>(`/admin/devices/${deviceId}/web-session`, {
+    method: "POST",
+  });
+}
+
+export async function createQuickWebSession(rustdeskId: string) {
+  return request<WebSessionTicket>("/admin/remote/web-session", {
+    method: "POST",
+    body: JSON.stringify({ rustdesk_id: rustdeskId }),
+  });
+}

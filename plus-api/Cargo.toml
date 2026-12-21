@@ -1,6 +1,6 @@
 [package]
 name = "plus-api"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -24,3 +24,15 @@ anyhow = "1"
 async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 zip = "0.6"
+prost = "0.13"
+bytes = "1"
+base64 = "0.22"
+sha2 = "0.10"
+blake2 = "0.10"
+ed25519-dalek = "2"
+crypto_box = { version = "0.9", features = ["salsa20"] }
+crypto_secretbox = "0.1"
+ruzstd = "0.7"
+
+[build-dependencies]
+prost-build = "0.13"

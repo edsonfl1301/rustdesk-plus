@@ -1,7 +1,8 @@
 FROM rust:1-slim-bookworm AS api-builder
 WORKDIR /app
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
-COPY plus-api/Cargo.toml plus-api/Cargo.lock* ./
+RUN apt-get update && apt-get install -y pkg-config libssl-dev protobuf-compiler && rm -rf /var/lib/apt/lists/*
+COPY plus-api/Cargo.toml plus-api/Cargo.lock* plus-api/build.rs ./
+COPY plus-api/protos ./protos
 COPY plus-api/src ./src
 COPY plus-api/migrations ./migrations
 RUN cargo build --release
