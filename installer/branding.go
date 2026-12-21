@@ -7,7 +7,6 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"image"
 	_ "image/png"
 	"math/big"
@@ -21,8 +20,6 @@ import (
 	"time"
 	"unicode/utf16"
 	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 // ── Branding build-time flags (Base64 for UTF-8 safety in -ldflags) ───────────

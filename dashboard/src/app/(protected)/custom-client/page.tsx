@@ -276,7 +276,23 @@ export default function CustomModulesPage() {
   }
 
   useEffect(() => {
-    void refresh();
+    let cancelled = false;
+    Promise.all([listCustomModules(), listBranches()])
+      .then(([mods, brs]) => {
+        if (cancelled) return;
+        setModules(mods);
+        setBranches(brs);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setError(e instanceof Error ? e.message : "Erro ao carregar módulos.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   function openNew(type: CustomModuleType) {
