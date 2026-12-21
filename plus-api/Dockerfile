@@ -19,6 +19,9 @@ COPY installer/ ./build-src/installer/
 
 RUN cd /app/build-src/agent && go mod download \
     && cd /app/build-src/installer && go mod download \
+    && touch rustdesk-agent.exe \
+    && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/warm.exe . \
+    && rm -f /tmp/warm.exe rustdesk-agent.exe \
     && mkdir -p /app/generated
 
 ENV INSTALLER_SOURCE_DIR=/app/build-src
