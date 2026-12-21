@@ -835,45 +835,58 @@ func runSession(hwnd uintptr, apiBase, slug string) {
 		return
 	}
 
-	// 4. Launch RustDesk engine using --tray (registers with hbbs cleanly in portable mode),
-	// attached to a Win32 Job Object so closing this window terminates the entire tree.
+	// 4. Always launch RustDesk engine with --server attached to a Win32 Job Object
+	// (handles both portable and installed-with-stopped-service machines without calling sc/PowerShell).
 	postStatus("Iniciando sessão de suporte...")
-	if isPortable {
-		jobHandle = createKillOnCloseJob()
-		cmd := exec.Command(exePath, "--tray")
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		if err := cmd.Start(); err != nil {
-			postErr("Falha ao iniciar RustDesk portátil: " + err.Error())
-			return
-		}
-		qsChildCmd = cmd
-		assignProcessToJob(jobHandle, uint32(cmd.Process.Pid))
-	} else {
-		cmd := exec.Command(exePath, "--tray")
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		if err := cmd.Start(); err == nil {
-			qsChildCmd = cmd
-		}
+	jobHandle = createKillOnCloseJob()
+	cmd := exec.Command(exePath, "--server")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Start(); err != nil {
+		postErr("Falha ao iniciar o RustDesk: " + err.Error())
+		return
 	}
+	qsChildCmd = cmd
+	assignProcessToJob(jobHandle, uint32(cmd.Process.Pid))
 
-	time.Sleep(1500 * time.Millisecond)
-
-	// 5. Wait for RustDesk ID, re-apply session password, let hbbs register, and check in
-	for i := 0; i < 60; i++ {
+	// 5. Wait for RustDesk ID, enable Copy ID immediately, apply session password,
+	// and poll /checkin until hbbs confirms live online presence.
+	var foundID string
+	for i := 0; i < 40; i++ {
 		if id := getRustDeskID(exePath); id != "" {
-			stateMu.Lock()
-			qsID = id
-			stateMu.Unlock()
-			setPasswordQuick(exePath, sessionPwd)
-			time.Sleep(1500 * time.Millisecond)
-			reportCheckin(apiBase, slug, id, meta.PasswordMode, sessionPwd)
-			postStatus("Pronto para atendimento — aguarde o técnico conectar.")
-			_PostMessageW.Call(hwnd, wmQSReady, 0, 0)
-			return
+			foundID = id
+			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	postStatus("RustDesk iniciado. Caso o ID não apareça, reabra este módulo.")
+	if foundID == "" {
+		postStatus("RustDesk iniciado. Caso o ID não apareça, reabra este módulo.")
+		return
+	}
+
+	stateMu.Lock()
+	qsID = foundID
+	stateMu.Unlock()
+	_PostMessageW.Call(hwnd, wmQSReady, 0, 0)
+	setPasswordQuick(exePath, sessionPwd)
+
+	postStatus("Conectando ao servidor de suporte...")
+	fallbackLaunched := false
+	for attempt := 0; attempt < 15; attempt++ {
+		if reportCheckin(apiBase, slug, foundID, meta.PasswordMode, sessionPwd) {
+			postStatus("Online — pronto para atendimento!")
+			return
+		}
+		if attempt == 3 && !fallbackLaunched {
+			fallbackLaunched = true
+			fb := exec.Command(exePath)
+			fb.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			if err := fb.Start(); err == nil {
+				assignProcessToJob(jobHandle, uint32(fb.Process.Pid))
+			}
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+	postStatus("Aguardando conexão com o servidor (tente Modo Administrador).")
 }
 
 func fetchMeta(apiBase, slug string) (*moduleMeta, error) {
@@ -1024,7 +1037,7 @@ func getRustDeskID(exePath string) string {
 	return ""
 }
 
-func reportCheckin(apiBase, slug, rustdeskID, passwordMode, sessionPwd string) {
+func reportCheckin(apiBase, slug, rustdeskID, passwordMode, sessionPwd string) bool {
 	host, _ := os.Hostname()
 	user := os.Getenv("USERNAME")
 	body := map[string]string{
@@ -1039,17 +1052,29 @@ func reportCheckin(apiBase, slug, rustdeskID, passwordMode, sessionPwd string) {
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return
+		return false
 	}
 	req, err := http.NewRequest("POST", apiBase+"/api/modules/"+slug+"/checkin", bytes.NewReader(payload))
 	if err != nil {
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 10 * time.Second}
-	if resp, err := client.Do(req); err == nil {
-		resp.Body.Close()
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false
+	}
+	var out struct {
+		HbbsOnline bool `json:"hbbs_online"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false
+	}
+	return out.HbbsOnline
 }
 
 func createKillOnCloseJob() windows.Handle {

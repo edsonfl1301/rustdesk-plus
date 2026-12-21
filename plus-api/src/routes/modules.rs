@@ -741,6 +741,14 @@ async fn public_checkin(
         }
     }
 
+    let hbbs_addr =
+        std::env::var("HBBS_PRESENCE_ADDR").unwrap_or_else(|_| "hbbs:21115".to_string());
+    let hbbs_online = crate::presence::query(&hbbs_addr, &[rd_id.to_string()])
+        .await
+        .ok()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(false);
+
     let placeholder_uuid = format!("mod-{rd_id}");
     let device_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM devices WHERE tenant_id = $1 AND rustdesk_id = $2 AND deleted_at IS NULL \
@@ -753,7 +761,8 @@ async fn public_checkin(
 
     let target_id = if let Some(id) = device_id {
         sqlx::query(
-            "UPDATE devices SET online = true, last_seen_at = now(), \
+            "UPDATE devices SET online = $5, last_seen_at = now(), \
+             online_since = CASE WHEN $5 AND devices.online = false THEN now() ELSE devices.online_since END, \
              hostname = COALESCE(NULLIF($2, ''), hostname), \
              os = COALESCE(NULLIF($3, ''), os), \
              branch_id = COALESCE(branch_id, $4) \
@@ -763,14 +772,15 @@ async fn public_checkin(
         .bind(body.hostname.as_deref().unwrap_or(""))
         .bind(body.os.as_deref().unwrap_or("windows"))
         .bind(branch_id)
+        .bind(hbbs_online)
         .execute(&state.db)
         .await?;
         id
     } else {
         sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO devices (rustdesk_id, uuid, hostname, os, alias, branch_id, tenant_id, online, online_since, last_seen_at) \
-             VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), $6, $7, true, now(), now()) \
-             ON CONFLICT (tenant_id, uuid) DO UPDATE SET online = true, last_seen_at = now() \
+             VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, CASE WHEN $8 THEN now() ELSE NULL END, now()) \
+             ON CONFLICT (tenant_id, uuid) DO UPDATE SET online = EXCLUDED.online, last_seen_at = now() \
              RETURNING id",
         )
         .bind(rd_id)
@@ -780,6 +790,7 @@ async fn public_checkin(
         .bind(body.username.as_deref().unwrap_or(""))
         .bind(branch_id)
         .bind(tenant_id)
+        .bind(hbbs_online)
         .fetch_one(&state.db)
         .await?
     };
@@ -814,7 +825,11 @@ async fn public_checkin(
         }
     }
 
-    Ok(Json(json!({ "ok": true, "device_id": target_id })))
+    Ok(Json(json!({
+        "ok": true,
+        "device_id": target_id,
+        "hbbs_online": hbbs_online,
+    })))
 }
 
 #[cfg(test)]
