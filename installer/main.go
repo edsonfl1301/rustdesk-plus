@@ -226,6 +226,11 @@ var (
 
 // ── Entry Point ───────────────────────────────────────────────────────────────
 func main() {
+	if moduleMode == "quicksupport" {
+		runQuickSupportApp()
+		return
+	}
+
 	if serverIP == "" || tenantID == "" {
 		msgBox(0, "Este instalador não foi configurado corretamente.\n\nBaixe o instalador pelo painel de gerenciamento.", "Erro de Configuração", MB_ICONERROR|MB_OK)
 		return
@@ -236,12 +241,20 @@ func main() {
 		return
 	}
 
+	if isSilentMode() {
+		if err := runInstallCore(func(int) {}, func(string, int) {}); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
 	icc := INITCOMMONCONTROLSEX{DwSize: 8, DwICC: ICC_PROGRESS_CLASS}
 	_InitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
 
 	hInst, _, _ = _GetModuleHandleW.Call(0)
 	hBrushBg, _, _ = _CreateSolidBrush.Call(clrBodyBg)
-	hBrushHdr, _, _ = _CreateSolidBrush.Call(clrHeaderBg)
+	hdrBGR, _, _, _, _, _ := headerColors()
+	hBrushHdr, _, _ = _CreateSolidBrush.Call(hdrBGR)
 
 	cursor, _, _ := _LoadCursorW.Call(0, IDC_ARROW)
 	className, _ := windows.UTF16PtrFromString("RDPlusInstaller")
@@ -260,7 +273,7 @@ func main() {
 	x := (int(sm_cx) - winW) / 2
 	y := (int(sm_cy) - winH) / 2
 
-	title, _ := windows.UTF16PtrFromString("RustDesk Plus — Instalação")
+	title, _ := windows.UTF16PtrFromString(brandTitle("RustDesk Plus") + " — Instalação")
 	hwndMain, _, _ = _CreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
@@ -392,48 +405,48 @@ func createControls(hwnd uintptr) {
 // ── Pintura principal ─────────────────────────────────────────────────────────
 func paintAll(hdc uintptr) {
 	// ── Header ────────────────────────────────────────────────────────────────
+	_, fgBGR, subBGR, hr, hg, hb := headerColors()
 	hdrRect := RECT{0, 0, winW, int32(hdrH)}
 	_FillRect.Call(hdc, uintptr(unsafe.Pointer(&hdrRect)), hBrushHdr)
 
-	// Linha divisória sutil
-	pen1, _, _ := _CreatePen.Call(PS_SOLID, 1, clrHeaderBdr)
-	oldPen, _, _ := _SelectObject.Call(hdc, pen1)
-	_MoveToEx.Call(hdc, 0, uintptr(hdrH-1), 0)
-	_LineTo.Call(hdc, winW, uintptr(hdrH-1))
-	_SelectObject.Call(hdc, oldPen)
-	_DeleteObject.Call(pen1)
-
-	// Dot decorativo azul
-	dotBrush, _, _ := _CreateSolidBrush.Call(clrAccent)
-	dotPen, _, _ := _CreatePen.Call(PS_SOLID, 0, clrAccent)
-	_SelectObject.Call(hdc, dotBrush)
-	_SelectObject.Call(hdc, dotPen)
-	_Ellipse.Call(hdc, padX, 28, padX+12, 40)
-	_DeleteObject.Call(dotBrush)
-	_DeleteObject.Call(dotPen)
+	// Logo embutido ou dot decorativo
+	textX := padX
+	if drawnW := drawEmbeddedLogo(hdc, padX, 20, 56, 56, hr, hg, hb); drawnW > 0 {
+		textX = padX + drawnW + 14
+	} else {
+		dotBrush, _, _ := _CreateSolidBrush.Call(accentColorBGR())
+		dotPen, _, _ := _CreatePen.Call(PS_SOLID, 0, accentColorBGR())
+		_SelectObject.Call(hdc, dotBrush)
+		_SelectObject.Call(hdc, dotPen)
+		_Ellipse.Call(hdc, padX, 28, padX+12, 40)
+		_DeleteObject.Call(dotBrush)
+		_DeleteObject.Call(dotPen)
+		textX = padX + 20
+	}
 
 	// Título principal
 	_SetBkMode.Call(hdc, TRANSPARENT)
-	_SetTextColor.Call(hdc, clrWhite)
+	_SetTextColor.Call(hdc, fgBGR)
 	hf1 := createFont(20, true)
 	old1, _, _ := _SelectObject.Call(hdc, hf1)
-	title, _ := windows.UTF16PtrFromString("RustDesk Plus")
-	_TextOutW.Call(hdc, padX+20, 22, uintptr(unsafe.Pointer(title)), uintptr(len("RustDesk Plus")))
+	drawTextW(hdc, textX, 20, brandTitle("RustDesk Plus"))
 	_SelectObject.Call(hdc, old1)
 	_DeleteObject.Call(hf1)
 
 	// Subtítulo
-	_SetTextColor.Call(hdc, clrSubtext)
+	_SetTextColor.Call(hdc, subBGR)
 	hf2 := createFont(12, false)
 	old2, _, _ := _SelectObject.Call(hdc, hf2)
-	sub, _ := windows.UTF16PtrFromString("Instalação de Acesso Remoto Gerenciado")
-	_TextOutW.Call(hdc, padX+20, 50, uintptr(unsafe.Pointer(sub)), uintptr(len("Instalação de Acesso Remoto Gerenciado")))
+	drawTextW(hdc, textX, 48, brandWelcome("Instalação de Acesso Remoto Gerenciado"))
 
-	// Servidor
-	_SetTextColor.Call(hdc, clrMuted)
-	srv := "○  " + serverIP
-	srvW, _ := windows.UTF16PtrFromString(srv)
-	_TextOutW.Call(hdc, padX+20, 70, uintptr(unsafe.Pointer(srvW)), uintptr(len(srv)))
+	// Empresa / servidor
+	subLine := brandCompany("")
+	if subLine != "" {
+		subLine += "  ·  " + serverIP
+	} else {
+		subLine = "○  " + serverIP
+	}
+	drawTextW(hdc, textX, 68, subLine)
 	_SelectObject.Call(hdc, old2)
 	_DeleteObject.Call(hf2)
 
@@ -461,16 +474,28 @@ func paintAll(hdc uintptr) {
 		// Fill
 		fillW := progressPct * progW / 100
 		if fillW > 0 {
-			fillColor := clrAccent
+			fillColor := accentColorBGR()
 			if currentStep == 5 {
 				fillColor = clrSuccess
 			}
-			fillBrush, _, _ := _CreateSolidBrush.Call(uintptr(fillColor))
+			fillBrush, _, _ := _CreateSolidBrush.Call(fillColor)
 			fillR := RECT{int32(padX), int32(progY), int32(padX + fillW), int32(progY + progH)}
 			_FillRect.Call(hdc, uintptr(unsafe.Pointer(&fillR)), fillBrush)
 			_DeleteObject.Call(fillBrush)
 		}
 	}
+
+	// Rodapé de reconhecimento
+	_SetTextColor.Call(hdc, clrSubtext)
+	hfFoot := createFont(11, false)
+	oldFoot, _, _ := _SelectObject.Call(hdc, hfFoot)
+	footText := "Powered by RustDesk"
+	if sup := brandSupportURL(); sup != "" {
+		footText += "  ·  " + sup
+	}
+	drawTextW(hdc, padX, winH-56, footText)
+	_SelectObject.Call(hdc, oldFoot)
+	_DeleteObject.Call(hfFoot)
 }
 
 func paintStep(hdc uintptr, idx int, label string) {
@@ -491,7 +516,7 @@ func paintStep(hdc uintptr, idx int, label string) {
 	case done:
 		fillColor, penColor = clrSuccess, clrSuccess
 	case active:
-		fillColor, penColor = clrAccent, clrAccent
+		fillColor, penColor = accentColorBGR(), accentColorBGR()
 	default:
 		fillColor, penColor = clrBodyBg, clrPending
 	}
@@ -567,13 +592,20 @@ func runInstall(hwnd uintptr) {
 		p, _ := windows.UTF16PtrFromString(s)
 		_PostMessageW.Call(hwnd, WM_APP_ERROR, 0, uintptr(unsafe.Pointer(p)))
 	}
+	if err := runInstallCore(step, status); err != nil {
+		fail(err.Error())
+		return
+	}
+	_PostMessageW.Call(hwnd, WM_APP_DONE, 0, 0)
+}
 
+func runInstallCore(step func(int), status func(string, int)) error {
 	// Etapa 1 — parar processos
 	step(1)
 	status("Parando processos existentes...", 5)
 	stopRustDeskProcesses()
 
-	// Etapa 2 — instalar RustDesk (cliente com marca, se disponivel; senao oficial)
+	// Etapa 2 — instalar RustDesk (cliente com marca se houver; senão oficial do servidor)
 	step(2)
 	setupExe := filepath.Join(os.TempDir(), "rustdesk-setup.exe")
 	usedBranded := false
@@ -591,40 +623,31 @@ func runInstall(hwnd uintptr) {
 			setupExe = ""
 		} else {
 			status("Baixando RustDesk...", 10)
-			if err := downloadWithProgress(rustdeskDownload, setupExe, func(pct int) {
+			if err := downloadRustDeskWithFallback(setupExe, func(pct int) {
 				status(fmt.Sprintf("Baixando RustDesk...  %d%%", pct), 10+pct/3)
 			}); err != nil {
-				fail("Download falhou: " + err.Error())
-				return
+				return fmt.Errorf("Download falhou: %w", err)
 			}
 		}
 	}
 	if setupExe != "" {
 		status("Instalando RustDesk...", 44)
-		// Timeout: sem isso, um install travado congela a interface pra sempre.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		cmd := exec.CommandContext(ctx, setupExe, "--silent-install")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		err := cmd.Run()
 		cancel()
 		if ctx.Err() == context.DeadlineExceeded {
-			fail("A instalacao demorou demais e foi cancelada. Feche o RustDesk se estiver aberto e tente novamente.")
-			return
+			return fmt.Errorf("A instalacao demorou demais e foi cancelada. Feche o RustDesk se estiver aberto e tente novamente.")
 		}
 		if err != nil {
-			fail("Instalacao falhou: " + err.Error())
-			return
+			return fmt.Errorf("Instalacao falhou: %w", err)
 		}
 		stopRustDeskProcesses()
 		rustdeskExe = resolveInstalledExe()
-		// O RustDesk registra o servico e chama helpers pelo nome fixo
-		// "RustDesk.exe". O build com marca renomeia o executavel, entao sem
-		// esta copia o servico aponta para um arquivo inexistente e nao sobe.
 		ensureCanonicalExe()
 	}
 
-	// O cliente Flutter depende do runtime VC++. Sem ele o executavel instalado
-	// falha com 0xc0000135 (DLL nao encontrada).
 	ensureVCRedist()
 
 	// Etapa 3 — configurar
@@ -636,8 +659,7 @@ func runInstall(hwnd uintptr) {
 	appData, _ := os.UserConfigDir()
 	configDir := filepath.Join(appData, "RustDesk", "config")
 	if err := os.MkdirAll(configDir, 0755); err != nil {
-		fail("Erro ao criar config: " + err.Error())
-		return
+		return fmt.Errorf("Erro ao criar config: %w", err)
 	}
 
 	var sb strings.Builder
@@ -655,23 +677,16 @@ func runInstall(hwnd uintptr) {
 	}
 
 	if err := os.WriteFile(filepath.Join(configDir, "RustDesk2.toml"), []byte(sb.String()), 0644); err != nil {
-		fail("Erro ao salvar config: " + err.Error())
-		return
+		return fmt.Errorf("Erro ao salvar config: %w", err)
 	}
 	if err := applyRustDeskOptions(); err != nil {
-		// Tipicamente runtime ausente (0xc0000135): instala o VC++ e tenta de novo.
 		status("Instalando componentes do Windows...", 60)
 		installVCRedist()
 		if err2 := applyRustDeskOptions(); err2 != nil {
-			fail("Erro ao aplicar opções: " + err2.Error())
-			return
+			return fmt.Errorf("Erro ao aplicar opções: %w", err2)
 		}
 	}
 
-	// A senha tem de ser definida PELO PROPRIO cliente (ele grava no formato
-	// interno dele) ANTES de propagar a config. O servico le o systemprofile —
-	// propagar antes deixava o servico com o valor escrito a mao no TOML, que o
-	// cliente nao aceita, resultando em "senha incorreta".
 	if unattendedPassword != "" {
 		status("Definindo senha de acesso remoto...", 68)
 		setRustDeskPasswordWithRetry(unattendedPassword)
@@ -685,23 +700,25 @@ func runInstall(hwnd uintptr) {
 	if agentEnabled == "true" {
 		status("Instalando agente de gerenciamento...", 78)
 		if err := installAgent(); err != nil {
-			fail("Erro no agente: " + err.Error())
-			return
+			return fmt.Errorf("Erro no agente: %w", err)
 		}
 	}
 
 	status("Ativando serviço de inicialização...", 86)
 	installRustDeskService()
 
-	// Reinicia o servico para garantir que ele releia a config final (com a senha).
 	status("Reiniciando serviço...", 93)
 	restartRustDeskService()
+
+	if id := getRustDeskID(rustdeskExe); id != "" {
+		reportModuleCheckin(id)
+	}
 
 	status("Iniciando RustDesk...", 97)
 	exec.Command(rustdeskExe).Start()
 
 	status("Instalação concluída!", 100)
-	_PostMessageW.Call(hwnd, WM_APP_DONE, 0, 0)
+	return nil
 }
 
 // ── Helpers de opções ─────────────────────────────────────────────────────────
@@ -753,6 +770,7 @@ func clearRustDeskConfigDirs() {
 	for _, dir := range []string{
 		`C:\Windows\System32\config\systemprofile\AppData\Roaming\RustDesk\config`,
 		`C:\Windows\SysWOW64\config\systemprofile\AppData\Roaming\RustDesk\config`,
+		`C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config`,
 	} {
 		os.RemoveAll(dir)
 	}
@@ -794,6 +812,7 @@ func propagateConfigToSystemProfile() {
 	dsts := []string{
 		`C:\Windows\System32\config\systemprofile\AppData\Roaming\RustDesk\config`,
 		`C:\Windows\SysWOW64\config\systemprofile\AppData\Roaming\RustDesk\config`,
+		`C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config`,
 	}
 	for _, dst := range dsts {
 		os.RemoveAll(dst)
@@ -920,7 +939,13 @@ func relaunchAsAdmin() {
 	_ShellExecuteW.Call(0,
 		uintptr(unsafe.Pointer(verb)),
 		uintptr(unsafe.Pointer(file)),
-		0, 0, SW_SHOW,
+		func() uintptr {
+			if len(os.Args) <= 1 {
+				return 0
+			}
+			p, _ := windows.UTF16PtrFromString(strings.Join(os.Args[1:], " "))
+			return uintptr(unsafe.Pointer(p))
+		}(), 0, SW_SHOW,
 	)
 }
 
@@ -930,6 +955,9 @@ func downloadWithProgress(url, dest string, progress func(int)) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	f, err := os.Create(dest)
 	if err != nil {
 		return err

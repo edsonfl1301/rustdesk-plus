@@ -15,7 +15,7 @@ COPY --from=api-builder /app/target/release/plus-api ./plus-api
 COPY plus-api/migrations ./migrations
 
 COPY agent/go.mod agent/main.go ./build-src/agent/
-COPY installer/go.mod installer/main.go ./build-src/installer/
+COPY installer/ ./build-src/installer/
 
 RUN cd /app/build-src/agent && go mod download \
     && cd /app/build-src/installer && go mod download \

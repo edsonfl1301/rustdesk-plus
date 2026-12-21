@@ -5,6 +5,8 @@ mod db;
 mod error;
 mod installer;
 mod models;
+mod module_builder;
+mod pe_icon;
 mod presence;
 mod routes;
 mod state;
@@ -58,6 +60,7 @@ async fn main() {
         .route("/health", get(health))
         .merge(routes::admin::router())
         .merge(routes::audit::router())
+        .merge(routes::modules::router())
         .merge(routes::remote::router())
         .merge(routes::scripts::router())
         .merge(routes::client::router())
