@@ -16,7 +16,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -219,9 +221,12 @@ var (
 	hInst     uintptr
 	hBrushBg  uintptr // body bg
 	hBrushHdr uintptr // header bg
-	installing bool
-	currentStep int // 0=idle 1-4=active step 5=done 6=error
-	progressPct int // 0-100
+	installing     bool
+	currentStep    int // 0=idle 1-4=active step 5=done 6=error
+	progressPct    int // 0-100
+	hostMu         sync.Mutex
+	hostStatusText string
+	hostErrorText  string
 )
 
 // ── Entry Point ───────────────────────────────────────────────────────────────
@@ -247,6 +252,9 @@ func main() {
 		}
 		return
 	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	icc := INITCOMMONCONTROLSEX{DwSize: 8, DwICC: ICC_PROGRESS_CLASS}
 	_InitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
@@ -327,7 +335,9 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 
 	case WM_APP_STATUS:
-		text := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(lParam)))
+		hostMu.Lock()
+		text := hostStatusText
+		hostMu.Unlock()
 		setWinText(hwndStat, text)
 
 	case WM_APP_PROGRESS:
@@ -350,7 +360,9 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		_PostQuitMessage.Call(0)
 
 	case WM_APP_ERROR:
-		text := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(lParam)))
+		hostMu.Lock()
+		text := hostErrorText
+		hostMu.Unlock()
 		currentStep = 6
 		progressPct = 0
 		installing = false
@@ -584,13 +596,17 @@ func runInstall(hwnd uintptr) {
 		_PostMessageW.Call(hwnd, WM_APP_STEP, uintptr(n), 0)
 	}
 	status := func(s string, pct int) {
-		p, _ := windows.UTF16PtrFromString(s)
-		_PostMessageW.Call(hwnd, WM_APP_STATUS, 0, uintptr(unsafe.Pointer(p)))
+		hostMu.Lock()
+		hostStatusText = s
+		hostMu.Unlock()
+		_PostMessageW.Call(hwnd, WM_APP_STATUS, 0, 0)
 		_PostMessageW.Call(hwnd, WM_APP_PROGRESS, uintptr(pct), 0)
 	}
 	fail := func(s string) {
-		p, _ := windows.UTF16PtrFromString(s)
-		_PostMessageW.Call(hwnd, WM_APP_ERROR, 0, uintptr(unsafe.Pointer(p)))
+		hostMu.Lock()
+		hostErrorText = s
+		hostMu.Unlock()
+		_PostMessageW.Call(hwnd, WM_APP_ERROR, 0, 0)
 	}
 	if err := runInstallCore(step, status); err != nil {
 		fail(err.Error())
@@ -950,7 +966,12 @@ func relaunchAsAdmin() {
 }
 
 func downloadWithProgress(url, dest string, progress func(int)) error {
-	resp, err := http.Get(url)
+	client := &http.Client{
+		Transport: &http.Transport{
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+	}
+	resp, err := client.Get(url)
 	if err != nil {
 		return err
 	}
@@ -958,30 +979,68 @@ func downloadWithProgress(url, dest string, progress func(int)) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	f, err := os.Create(dest)
+	partPath := dest + ".part"
+	f, err := os.Create(partPath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(partPath)
+	}
 	total := resp.ContentLength
 	var done int64
+	lastPct := -1
 	buf := make([]byte, 32*1024)
 	for {
-		n, err := resp.Body.Read(buf)
+		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
-			f.Write(buf[:n])
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				cleanup()
+				return werr
+			}
 			done += int64(n)
 			if total > 0 {
-				progress(int(float64(done) / float64(total) * 100))
+				pct := int(float64(done) / float64(total) * 100)
+				if pct > 100 {
+					pct = 100
+				}
+				if pct != lastPct {
+					lastPct = pct
+					progress(pct)
+				}
 			}
 		}
-		if err == io.EOF {
-			return nil
+		if rerr == io.EOF {
+			break
 		}
-		if err != nil {
-			return err
+		if rerr != nil {
+			cleanup()
+			return rerr
 		}
 	}
+	if done == 0 {
+		cleanup()
+		return fmt.Errorf("download retornou arquivo vazio")
+	}
+	if total > 0 && done != total {
+		cleanup()
+		return fmt.Errorf("download incompleto (%d de %d bytes)", done, total)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	_ = os.Remove(dest)
+	if err := os.Rename(partPath, dest); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	return nil
 }
 
 // downloadBranded tenta baixar o cliente com marca do tenant. true se OK.

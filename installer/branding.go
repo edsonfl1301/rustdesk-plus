@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,6 +51,7 @@ var (
 	_GlobalLock        = kernel32.NewProc("GlobalLock")
 	_GlobalUnlock      = kernel32.NewProc("GlobalUnlock")
 	digitsOnlyRe       = regexp.MustCompile(`\b(\d{6,15})\b`)
+	tomlIDRe           = regexp.MustCompile(`(?m)^\s*id\s*=\s*['"]?(\d{6,15})['"]?\s*$`)
 	cachedLogoBGRA     []byte
 	cachedLogoW        int
 	cachedLogoH        int
@@ -278,15 +280,51 @@ func downloadRustDeskWithFallback(dest string, onProgress func(int)) error {
 }
 
 func getRustDeskID(exePath string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exePath, "--get-id")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
+	if out, err := cmd.Output(); err == nil {
+		if id := digitsOnlyRe.FindString(string(out)); id != "" {
+			return id
+		}
 	}
-	return digitsOnlyRe.FindString(string(out))
+
+	var candidates []string
+	if appData, err := os.UserConfigDir(); err == nil && appData != "" {
+		candidates = append(candidates, filepath.Join(appData, "RustDesk", "config", "RustDesk.toml"))
+	}
+	candidates = append(candidates,
+		`C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk.toml`,
+		`C:\Windows\System32\config\systemprofile\AppData\Roaming\RustDesk\config\RustDesk.toml`,
+	)
+	for _, path := range candidates {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if m := tomlIDRe.FindSubmatch(data); len(m) == 2 {
+			return string(m[1])
+		}
+	}
+	return ""
+}
+
+func setRustDeskPasswordQuick(exePath, password string) {
+	if strings.TrimSpace(password) == "" {
+		return
+	}
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, exePath, "--password", password)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 func reportModuleCheckin(rustdeskID string) {

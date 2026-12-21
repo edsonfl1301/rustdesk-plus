@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -30,21 +32,28 @@ const (
 )
 
 var (
-	qsHwnd       uintptr
-	qsStatHwnd   uintptr
-	qsCopyIDBtn  uintptr
-	qsCopyPwdBtn uintptr
-	qsID         string
-	qsPwd        string
-	qsChildCmd   *exec.Cmd
-	qsCfgBackup  []byte
-	qsHadCfg     bool
-	qsCfgPath    string
-	qsHdrBrush   uintptr
-	qsCardBrush  uintptr
+	qsHwnd        uintptr
+	qsStatHwnd    uintptr
+	qsCopyIDBtn   uintptr
+	qsCopyPwdBtn  uintptr
+	qsID          string
+	qsPwd         string
+	qsMu          sync.Mutex
+	qsStatusText  string
+	qsErrorText   string
+	qsChildCmd    *exec.Cmd
+	qsIsInstalled bool
+	qsCfgBackup   []byte
+	qsHadCfg      bool
+	qsCfgPath     string
+	qsHdrBrush    uintptr
+	qsCardBrush   uintptr
 )
 
 func runQuickSupportApp() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	if serverIP == "" || tenantID == "" {
 		msgBox(0, "Este módulo não foi configurado corretamente.\n\nBaixe novamente pelo link de suporte.", "Erro de Configuração", MB_ICONERROR|MB_OK)
 		return
@@ -154,12 +163,17 @@ func qsWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmQSStatus:
-		text := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(lParam)))
+		qsMu.Lock()
+		text := qsStatusText
+		qsMu.Unlock()
 		setWinText(qsStatHwnd, text)
 
 	case wmQSReady:
-		_InvalidateRect.Call(hwnd, 0, 0)
-		if qsID != "" {
+		qsMu.Lock()
+		id := qsID
+		qsMu.Unlock()
+		_InvalidateRect.Call(hwnd, 0, 1)
+		if id != "" {
 			_EnableWindow.Call(qsCopyIDBtn, 1)
 		}
 		if passwordMode == "one_time" && qsCopyPwdBtn != 0 {
@@ -167,7 +181,9 @@ func qsWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 
 	case wmQSError:
-		text := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(lParam)))
+		qsMu.Lock()
+		text := qsErrorText
+		qsMu.Unlock()
 		setWinText(qsStatHwnd, "Erro: "+text)
 		msgBox(hwnd, "Não foi possível iniciar o suporte rápido:\n\n"+text, "Erro", MB_ICONERROR|MB_OK)
 
@@ -309,8 +325,11 @@ func qsPaintAll(hdc uintptr) {
 	hfID := createFont(28, true)
 	oldID, _, _ := _SelectObject.Call(hdc, hfID)
 	displayID := "Aguardando..."
-	if qsID != "" {
-		displayID = formatRustDeskID(qsID)
+	qsMu.Lock()
+	curID := qsID
+	qsMu.Unlock()
+	if curID != "" {
+		displayID = formatRustDeskID(curID)
 	}
 	idY := int(cardTop) + 42
 	if passwordMode == "one_time" {
@@ -344,17 +363,24 @@ func qsPaintAll(hdc uintptr) {
 
 func startQuickSupportSession(hwnd uintptr) {
 	postStatus := func(s string) {
-		p, _ := windows.UTF16PtrFromString(s)
-		_PostMessageW.Call(hwnd, wmQSStatus, 0, uintptr(unsafe.Pointer(p)))
+		qsMu.Lock()
+		qsStatusText = s
+		qsMu.Unlock()
+		_PostMessageW.Call(hwnd, wmQSStatus, 0, 0)
 	}
 	postErr := func(s string) {
-		p, _ := windows.UTF16PtrFromString(s)
-		_PostMessageW.Call(hwnd, wmQSError, 0, uintptr(unsafe.Pointer(p)))
+		qsMu.Lock()
+		qsErrorText = s
+		qsMu.Unlock()
+		_PostMessageW.Call(hwnd, wmQSError, 0, 0)
 	}
 
 	// Use installed RustDesk if present; otherwise download into per-user LocalAppData (no admin required)
 	exePath := `C:\Program Files\RustDesk\rustdesk.exe`
-	if _, err := os.Stat(exePath); err != nil {
+	isInstalled := false
+	if fi, err := os.Stat(exePath); err == nil && fi.Size() > 5*1024*1024 {
+		isInstalled = true
+	} else {
 		baseDir := os.Getenv("LOCALAPPDATA")
 		if baseDir == "" {
 			baseDir = os.TempDir()
@@ -365,7 +391,12 @@ func startQuickSupportSession(hwnd uintptr) {
 			return
 		}
 		exePath = filepath.Join(qsDir, "rustdesk.exe")
-		if _, err := os.Stat(exePath); err != nil {
+		needDownload := true
+		if fi, err := os.Stat(exePath); err == nil && fi.Size() > 5*1024*1024 {
+			needDownload = false
+		}
+		if needDownload {
+			_ = os.Remove(exePath)
 			postStatus("Baixando RustDesk...")
 			if err := downloadRustDeskWithFallback(exePath, func(pct int) {
 				postStatus(fmt.Sprintf("Baixando RustDesk... %d%%", pct))
@@ -375,6 +406,7 @@ func startQuickSupportSession(hwnd uintptr) {
 			}
 		}
 	}
+	qsIsInstalled = isInstalled
 
 	postStatus("Configurando conexão segura...")
 	appData, _ := os.UserConfigDir()
@@ -395,6 +427,9 @@ func startQuickSupportSession(hwnd uintptr) {
 	if eff := tenantAPIURL(apiURL, tenantID); eff != "" {
 		fmt.Fprintf(&sb, "api-server = '%s'\n", eff)
 	}
+	if qsPwd != "" {
+		fmt.Fprintf(&sb, "permanent-password = '%s'\n", qsPwd)
+	}
 	if err := os.WriteFile(qsCfgPath, []byte(sb.String()), 0644); err != nil {
 		postErr("Falha ao gravar configuração: " + err.Error())
 		return
@@ -402,24 +437,43 @@ func startQuickSupportSession(hwnd uintptr) {
 
 	rustdeskExe = exePath
 	if qsPwd != "" {
-		setRustDeskPasswordWithRetry(qsPwd)
+		setRustDeskPasswordQuick(exePath, qsPwd)
 	}
 
 	postStatus("Iniciando sessão de suporte...")
-	cmd := exec.Command(exePath, "--tray")
-	if err := cmd.Start(); err == nil {
+	if !isInstalled {
+		cmd := exec.Command(exePath, "--server")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := cmd.Start(); err != nil {
+			postErr("Falha ao iniciar RustDesk portátil: " + err.Error())
+			return
+		}
 		qsChildCmd = cmd
+	} else {
+		scStart := exec.Command("sc", "start", "RustDesk")
+		scStart.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = scStart.Run()
+		cmd := exec.Command(exePath, "--tray")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := cmd.Start(); err == nil {
+			qsChildCmd = cmd
+		}
 	}
 
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 60; i++ {
 		if id := getRustDeskID(exePath); id != "" {
+			qsMu.Lock()
 			qsID = id
+			qsMu.Unlock()
+			if qsPwd != "" {
+				setRustDeskPasswordQuick(exePath, qsPwd)
+			}
 			reportModuleCheckin(id)
 			postStatus("Pronto para atendimento — aguarde o técnico conectar.")
 			_PostMessageW.Call(hwnd, wmQSReady, 0, 0)
 			return
 		}
-		time.Sleep(1 * time.Second)
+		time.Sleep(500 * time.Millisecond)
 	}
 	postStatus("RustDesk iniciado. Caso o ID não apareça, reabra este módulo.")
 }
@@ -428,6 +482,14 @@ func cleanupQuickSupport() {
 	if qsChildCmd != nil && qsChildCmd.Process != nil {
 		_ = qsChildCmd.Process.Kill()
 		qsChildCmd = nil
+	}
+	if !qsIsInstalled && rustdeskExe != "" && strings.Contains(strings.ToLower(rustdeskExe), "rustdeskplusqs") {
+		psCmd := exec.Command(
+			"powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+			`Get-Process rustdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*RustDeskPlusQS*' } | Stop-Process -Force -ErrorAction SilentlyContinue`,
+		)
+		psCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = psCmd.Run()
 	}
 	if qsCfgPath != "" {
 		if qsHadCfg {
