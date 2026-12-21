@@ -243,11 +243,49 @@ fn is_auth_error(msg: &str) -> bool {
 
 impl PendingLoginSession {
     pub async fn attempt_login(
-        mut self,
+        self,
         password: &str,
         operator_name: &str,
     ) -> Result<(LoginOutcome, Option<PendingLoginSession>)> {
+        self.attempt_login_with_mode(password, operator_name, false)
+            .await
+    }
+
+    pub async fn attempt_login_with_mode(
+        mut self,
+        password: &str,
+        operator_name: &str,
+        file_transfer: bool,
+    ) -> Result<(LoginOutcome, Option<PendingLoginSession>)> {
         let pw_hash = hash_password(password, &self.hash.salt, &self.hash.challenge);
+        let union = if file_transfer {
+            Some(proto::login_request::Union::FileTransfer(
+                proto::FileTransfer {
+                    dir: String::new(),
+                    show_hidden: false,
+                },
+            ))
+        } else {
+            None
+        };
+        let option = if file_transfer {
+            Some(OptionMessage {
+                enable_file_transfer: proto::option_message::BoolOption::Yes.into(),
+                ..Default::default()
+            })
+        } else {
+            Some(OptionMessage {
+                image_quality: proto::ImageQuality::Balanced.into(),
+                disable_audio: proto::option_message::BoolOption::Yes.into(),
+                supported_decoding: Some(SupportedDecoding {
+                    ability_vp9: 1,
+                    ability_vp8: 1,
+                    prefer: PreferCodec::Vp9.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
         let login = proto::Message {
             union: Some(message::Union::LoginRequest(LoginRequest {
                 username: self.peer_id.clone(),
@@ -257,16 +295,8 @@ impl PendingLoginSession {
                 my_platform: "Linux".to_string(),
                 version: CLIENT_VERSION.to_string(),
                 session_id: rand::random::<u64>(),
-                option: Some(OptionMessage {
-                    image_quality: proto::ImageQuality::Balanced.into(),
-                    supported_decoding: Some(SupportedDecoding {
-                        ability_vp9: 1,
-                        ability_vp8: 1,
-                        prefer: PreferCodec::Vp9.into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                option,
+                union,
                 ..Default::default()
             })),
         };
@@ -475,6 +505,26 @@ pub async fn connect_via_relay(
         LoginOutcome::Success(session) => Ok(session),
         LoginOutcome::AuthRequired(msg) | LoginOutcome::Error(msg) => {
             bail!("Login failed: {msg}")
+        }
+    }
+}
+
+pub async fn login_file_transfer(
+    hbbs_addr: &str,
+    hbbr_addr: &str,
+    server_key_b64: &str,
+    peer_id: &str,
+    password: &str,
+    operator_name: &str,
+) -> Result<RustDeskSession> {
+    let pending = open_relay_and_handshake(hbbs_addr, hbbr_addr, server_key_b64, peer_id).await?;
+    let (outcome, _) = pending
+        .attempt_login_with_mode(password, operator_name, true)
+        .await?;
+    match outcome {
+        LoginOutcome::Success(session) => Ok(session),
+        LoginOutcome::AuthRequired(msg) | LoginOutcome::Error(msg) => {
+            bail!("File transfer login failed: {msg}")
         }
     }
 }

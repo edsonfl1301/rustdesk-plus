@@ -16,9 +16,12 @@ use axum::{
     Json, Router,
 };
 use plus_api::rustdesk::{
-    client::{open_relay_and_handshake, LoginOutcome, PendingLoginSession, RustDeskSession},
+    client::{
+        login_file_transfer, open_relay_and_handshake, LoginOutcome, PendingLoginSession,
+        RustDeskSession,
+    },
     input,
-    proto::{self, message, misc, video_frame},
+    proto::{self, file_response, message, misc, video_frame},
 };
 use rand::RngCore;
 use serde::Deserialize;
@@ -45,6 +48,9 @@ const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub const PKT_VIDEO: u8 = 0x01;
 pub const PKT_CURSOR_DATA: u8 = 0x02;
 pub const PKT_CURSOR_POS: u8 = 0x03;
+pub const PKT_AUDIO: u8 = 0x04;
+pub const PKT_FILE_BLOCK: u8 = 0x05;
+pub const PKT_FILE_UPLOAD_CHUNK: u8 = 0x06;
 
 pub const CODEC_VP9: u8 = 0;
 pub const CODEC_VP8: u8 = 1;
@@ -357,6 +363,75 @@ pub fn encode_cursor_pos_packet(cp: &proto::CursorPosition) -> Vec<u8> {
     out
 }
 
+pub fn encode_audio_packet(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + data.len());
+    out.push(PKT_AUDIO);
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn encode_file_block_packet(job_id: i32, blk_id: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + data.len());
+    out.push(PKT_FILE_BLOCK);
+    out.extend_from_slice(&job_id.to_be_bytes());
+    out.extend_from_slice(&blk_id.to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+async fn next_file_msg(
+    opt: &mut Option<RustDeskSession>,
+) -> anyhow::Result<Option<proto::Message>> {
+    match opt.as_mut() {
+        Some(session) => session.next_message().await,
+        None => std::future::pending().await,
+    }
+}
+
+struct FileTransferCtx<'a> {
+    hbbs_addr: &'a str,
+    hbbr_addr: &'a str,
+    server_key: &'a str,
+    peer_id: &'a str,
+    password: &'a str,
+    operator_name: &'a str,
+    session: Option<RustDeskSession>,
+}
+
+impl<'a> FileTransferCtx<'a> {
+    async fn ensure_connected(&mut self, socket: &mut WebSocket) -> Option<&mut RustDeskSession> {
+        if self.session.is_none() {
+            match login_file_transfer(
+                self.hbbs_addr,
+                self.hbbr_addr,
+                self.server_key,
+                self.peer_id,
+                self.password,
+                self.operator_name,
+            )
+            .await
+            {
+                Ok(s) => {
+                    self.session = Some(s);
+                }
+                Err(e) => {
+                    let _ = send_json(
+                        socket,
+                        json!({
+                            "type": "file_error",
+                            "id": 0,
+                            "error": format!("Falha ao abrir canal de arquivos: {e}"),
+                        }),
+                    )
+                    .await;
+                    return None;
+                }
+            }
+        }
+        self.session.as_mut()
+    }
+}
+
 async fn wait_for_auth_submit(socket: &mut WebSocket) -> Option<String> {
     let fut = async {
         loop {
@@ -409,8 +484,8 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
     )
     .await;
 
-    let mut session = match session_result {
-        Ok(Some(s)) => s,
+    let (mut session, session_password) = match session_result {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             mark_audit_closed(&state, audit_id).await;
             return;
@@ -459,6 +534,16 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
     let mut keepalive = interval(WS_KEEPALIVE_INTERVAL);
     keepalive.tick().await;
     let mut last_activity = Instant::now();
+    let mut audio_enabled = false;
+    let mut ft_ctx = FileTransferCtx {
+        hbbs_addr: &hbbs_addr,
+        hbbr_addr: &hbbr_addr,
+        server_key: &server_key,
+        peer_id: &ticket.target_rustdesk_id,
+        password: &session_password,
+        operator_name: &ticket.operator_name,
+        session: None,
+    };
 
     loop {
         tokio::select! {
@@ -477,7 +562,7 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
             peer_res = session.next_message() => {
                 match peer_res {
                     Ok(Some(msg)) => {
-                        if !handle_peer_message(&mut socket, &mut session, msg).await {
+                        if !handle_peer_message(&mut socket, &mut session, msg, audio_enabled).await {
                             break;
                         }
                     }
@@ -498,13 +583,45 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                     }
                 }
             }
+            ft_res = next_file_msg(&mut ft_ctx.session) => {
+                match ft_res {
+                    Ok(Some(msg)) => {
+                        handle_file_message(&mut socket, &mut ft_ctx.session, msg).await;
+                    }
+                    Ok(None) => {
+                        ft_ctx.session = None;
+                        let _ = send_json(
+                            &mut socket,
+                            json!({ "type": "file_error", "id": 0, "error": "Canal de arquivos encerrado pelo host." }),
+                        ).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!("file transfer stream error: {e:#}");
+                        ft_ctx.session = None;
+                        let _ = send_json(
+                            &mut socket,
+                            json!({ "type": "file_error", "id": 0, "error": format!("Erro no canal de arquivos: {e}") }),
+                        ).await;
+                    }
+                }
+            }
             ws_msg = socket.recv() => {
                 match ws_msg {
                     Some(Ok(WsMessage::Text(text))) => {
                         last_activity = Instant::now();
-                        if !handle_browser_command(&mut socket, &mut session, &text).await {
+                        if !handle_browser_command(
+                            &mut socket,
+                            &mut session,
+                            &mut ft_ctx,
+                            &mut audio_enabled,
+                            &text,
+                        ).await {
                             break;
                         }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        last_activity = Instant::now();
+                        handle_browser_binary(&mut socket, &mut ft_ctx, &bytes).await;
                     }
                     Some(Ok(WsMessage::Ping(p))) => {
                         if socket.send(WsMessage::Pong(p)).await.is_err() {
@@ -513,7 +630,6 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                     }
                     Some(Ok(WsMessage::Pong(_))) => {}
                     Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
                 }
             }
         }
@@ -536,7 +652,7 @@ async fn run_auth_flow(
     peer_id: &str,
     tenant_password: &str,
     operator_name: &str,
-) -> anyhow::Result<Option<RustDeskSession>> {
+) -> anyhow::Result<Option<(RustDeskSession, String)>> {
     if server_key.trim().is_empty() {
         anyhow::bail!("Chave pública do servidor RustDesk não configurada.");
     }
@@ -589,7 +705,7 @@ async fn run_auth_flow(
         };
 
         match current.attempt_login(&password, operator_name).await {
-            Ok((LoginOutcome::Success(session), _)) => return Ok(Some(session)),
+            Ok((LoginOutcome::Success(session), _)) => return Ok(Some((session, password))),
             Ok((LoginOutcome::AuthRequired(reason), kept)) => {
                 prompt_reason = reason;
                 pending = kept;
@@ -614,6 +730,7 @@ async fn handle_peer_message(
     socket: &mut WebSocket,
     session: &mut RustDeskSession,
     msg: proto::Message,
+    audio_enabled: bool,
 ) -> bool {
     match msg.union {
         Some(message::Union::VideoFrame(vf)) => {
@@ -637,6 +754,15 @@ async fn handle_peer_message(
             let _ = session.send_video_received().await;
             true
         }
+        Some(message::Union::AudioFrame(af)) => {
+            if audio_enabled && !af.data.is_empty() {
+                let pkt = encode_audio_packet(&af.data);
+                if socket.send(WsMessage::Binary(pkt)).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
         Some(message::Union::CursorData(cd)) => {
             let pkt = encode_cursor_data_packet(&cd);
             socket.send(WsMessage::Binary(pkt)).await.is_ok()
@@ -649,8 +775,19 @@ async fn handle_peer_message(
             send_json(socket, json!({ "type": "cursor_id", "id": id.to_string() })).await
         }
         Some(message::Union::Clipboard(c)) => {
-            if c.format == proto::ClipboardFormat::Text as i32 && !c.compress {
-                if let Ok(text) = String::from_utf8(c.content) {
+            if c.format == proto::ClipboardFormat::Text as i32 {
+                let raw = if c.compress {
+                    match input::decompress_zstd(&c.content) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            tracing::warn!("clipboard zstd decompress failed: {e}");
+                            return true;
+                        }
+                    }
+                } else {
+                    c.content
+                };
+                if let Ok(text) = String::from_utf8(raw) {
                     return send_json(socket, json!({ "type": "clipboard", "text": text })).await;
                 }
             }
@@ -675,24 +812,149 @@ async fn handle_peer_message(
             )
             .await
         }
-        Some(message::Union::Misc(m)) => {
-            if let Some(misc::Union::CloseReason(reason)) = m.union {
+        Some(message::Union::Misc(m)) => match m.union {
+            Some(misc::Union::CloseReason(reason)) => {
                 let _ = send_json(
                     socket,
                     json!({ "type": "status", "state": "closed", "message": reason }),
                 )
                 .await;
-                return false;
+                false
             }
-            true
-        }
+            Some(misc::Union::ChatMessage(c)) => {
+                send_json(socket, json!({ "type": "chat", "text": c.text })).await
+            }
+            Some(misc::Union::AudioFormat(af)) => {
+                send_json(
+                    socket,
+                    json!({
+                        "type": "audio_format",
+                        "sample_rate": af.sample_rate,
+                        "channels": af.channels,
+                    }),
+                )
+                .await
+            }
+            _ => true,
+        },
         _ => true,
+    }
+}
+
+async fn handle_file_message(
+    socket: &mut WebSocket,
+    file_session: &mut Option<RustDeskSession>,
+    msg: proto::Message,
+) {
+    let Some(message::Union::FileResponse(fr)) = msg.union else {
+        return;
+    };
+    match fr.union {
+        Some(file_response::Union::Dir(dir)) => {
+            let _ = send_json(
+                socket,
+                json!({ "type": "file_dir", "dir": input::file_dir_to_json(&dir) }),
+            )
+            .await;
+        }
+        Some(file_response::Union::Digest(d)) => {
+            if let Some(s) = file_session.as_mut() {
+                let confirm = input::build_file_send_confirm(d.id, d.file_num, 0);
+                let _ = s.send_message(&confirm).await;
+            }
+            if d.is_upload {
+                let _ = send_json(
+                    socket,
+                    json!({
+                        "type": "file_upload_ready",
+                        "id": d.id,
+                        "file_num": d.file_num,
+                    }),
+                )
+                .await;
+            } else {
+                let _ = send_json(
+                    socket,
+                    json!({
+                        "type": "file_download_start",
+                        "id": d.id,
+                        "file_num": d.file_num,
+                        "size": d.file_size,
+                    }),
+                )
+                .await;
+            }
+        }
+        Some(file_response::Union::Block(b)) => {
+            let raw = if b.compressed {
+                match input::decompress_zstd(&b.data) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = send_json(
+                            socket,
+                            json!({
+                                "type": "file_error",
+                                "id": b.id,
+                                "error": format!("Erro ao descompactar bloco: {e}"),
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            } else {
+                b.data
+            };
+            let pkt = encode_file_block_packet(b.id, b.blk_id, &raw);
+            let _ = socket.send(WsMessage::Binary(pkt)).await;
+        }
+        Some(file_response::Union::Done(d)) => {
+            let _ = send_json(
+                socket,
+                json!({ "type": "file_done", "id": d.id, "file_num": d.file_num }),
+            )
+            .await;
+        }
+        Some(file_response::Union::Error(e)) => {
+            let _ = send_json(
+                socket,
+                json!({ "type": "file_error", "id": e.id, "error": e.error }),
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+async fn handle_browser_binary(
+    socket: &mut WebSocket,
+    ft_ctx: &mut FileTransferCtx<'_>,
+    bytes: &[u8],
+) {
+    if bytes.len() < 9 || bytes[0] != PKT_FILE_UPLOAD_CHUNK {
+        return;
+    }
+    let job_id = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let blk_id = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+    let payload = bytes[9..].to_vec();
+    if let Some(s) = ft_ctx.ensure_connected(socket).await {
+        let msg = input::build_file_block(job_id, 0, blk_id, payload);
+        if let Err(e) = s.send_message(&msg).await {
+            ft_ctx.session = None;
+            let _ = send_json(
+                socket,
+                json!({ "type": "file_error", "id": job_id, "error": format!("Falha ao enviar bloco: {e}") }),
+            )
+            .await;
+        }
     }
 }
 
 async fn handle_browser_command(
     socket: &mut WebSocket,
     session: &mut RustDeskSession,
+    ft_ctx: &mut FileTransferCtx<'_>,
+    audio_enabled: &mut bool,
     text: &str,
 ) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
@@ -736,6 +998,16 @@ async fn handle_browser_command(
             .get("text")
             .and_then(|v| v.as_str())
             .map(input::build_clipboard),
+        "chat" => val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(input::build_chat_message),
+        "audio" => {
+            let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            *audio_enabled = enabled;
+            Some(input::build_audio_option(!enabled))
+        }
         "switch_display" => val
             .get("display")
             .and_then(|v| v.as_i64())
@@ -756,6 +1028,129 @@ async fn handle_browser_command(
                 .and_then(|v| v.as_i64())
                 .map(|v| v as i32),
         )),
+        "file_list" => {
+            let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let include_hidden = val
+                .get("include_hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some(s) = ft_ctx.ensure_connected(socket).await {
+                if let Err(e) = s
+                    .send_message(&input::build_file_read_dir(path, include_hidden))
+                    .await
+                {
+                    ft_ctx.session = None;
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "file_error", "id": 0, "error": format!("Falha ao listar diretório: {e}") }),
+                    )
+                    .await;
+                }
+            }
+            return true;
+        }
+        "file_download" => {
+            let id = val.get("id").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            if let Some(s) = ft_ctx.ensure_connected(socket).await {
+                if let Err(e) = s
+                    .send_message(&input::build_file_send_request(id, path))
+                    .await
+                {
+                    ft_ctx.session = None;
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "file_error", "id": id, "error": format!("Falha ao solicitar download: {e}") }),
+                    )
+                    .await;
+                }
+            }
+            return true;
+        }
+        "file_upload_start" => {
+            let id = val.get("id").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            let size = val.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mtime = val
+                .get("modified_time")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if let Some(s) = ft_ctx.ensure_connected(socket).await {
+                if let Err(e) = s
+                    .send_message(&input::build_file_receive_request(id, path, size, mtime))
+                    .await
+                {
+                    ft_ctx.session = None;
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "file_error", "id": id, "error": format!("Falha ao iniciar upload: {e}") }),
+                    )
+                    .await;
+                }
+            }
+            return true;
+        }
+        "file_upload_end" => {
+            let id = val.get("id").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            if let Some(s) = ft_ctx.session.as_mut() {
+                if let Err(e) = s.send_message(&input::build_file_done(id, 0)).await {
+                    ft_ctx.session = None;
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "file_error", "id": id, "error": format!("Falha ao finalizar upload: {e}") }),
+                    )
+                    .await;
+                }
+            }
+            return true;
+        }
+        "file_mkdir" => {
+            let id = val.get("id").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            if let Some(s) = ft_ctx.ensure_connected(socket).await {
+                if let Err(e) = s
+                    .send_message(&input::build_file_create_dir(id, path))
+                    .await
+                {
+                    ft_ctx.session = None;
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "file_error", "id": id, "error": format!("Falha ao criar pasta: {e}") }),
+                    )
+                    .await;
+                }
+            }
+            return true;
+        }
+        "file_delete" => {
+            let id = val.get("id").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            let Some(path) = val.get("path").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            let is_dir = val.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+            let msg = if is_dir {
+                input::build_file_remove_dir(id, path, true)
+            } else {
+                input::build_file_remove_file(id, path)
+            };
+            if let Some(s) = ft_ctx.ensure_connected(socket).await {
+                if let Err(e) = s.send_message(&msg).await {
+                    ft_ctx.session = None;
+                    let _ = send_json(
+                        socket,
+                        json!({ "type": "file_error", "id": id, "error": format!("Falha ao excluir item: {e}") }),
+                    )
+                    .await;
+                }
+            }
+            return true;
+        }
         "ping" => {
             return send_json(socket, json!({ "type": "pong", "ts": val.get("ts") })).await;
         }
@@ -815,5 +1210,17 @@ mod tests {
         assert!(is_valid_rustdesk_id("47683762"));
         assert!(!is_valid_rustdesk_id("agent:PC01"));
         assert!(!is_valid_rustdesk_id("1234"));
+    }
+
+    #[test]
+    fn encodes_audio_and_file_block_packets() {
+        let apkt = encode_audio_packet(&[1, 2, 3, 4]);
+        assert_eq!(apkt, vec![PKT_AUDIO, 1, 2, 3, 4]);
+
+        let fpkt = encode_file_block_packet(42, 7, &[0xde, 0xad]);
+        assert_eq!(fpkt[0], PKT_FILE_BLOCK);
+        assert_eq!(&fpkt[1..5], &42i32.to_be_bytes());
+        assert_eq!(&fpkt[5..9], &7u32.to_be_bytes());
+        assert_eq!(&fpkt[9..], &[0xde, 0xad]);
     }
 }

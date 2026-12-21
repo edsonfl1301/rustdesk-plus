@@ -29,6 +29,20 @@ export type CursorShape = {
   dataUrl: string;
 };
 
+export type RemoteFileEntry = {
+  name: string;
+  type: "dir" | "dir_link" | "drive" | "file" | "file_link";
+  is_hidden: boolean;
+  size: number;
+  modified_time: number;
+};
+
+export type RemoteFileDir = {
+  id: number;
+  path: string;
+  entries: RemoteFileEntry[];
+};
+
 export type RemoteSessionCallbacks = {
   onState?: (state: SessionState, message?: string) => void;
   onAuthRequired?: (reason: string) => void;
@@ -45,11 +59,23 @@ export type RemoteSessionCallbacks = {
   onCursorPosition?: (x: number, y: number) => void;
   onClipboard?: (text: string) => void;
   onLatency?: (rttMs: number) => void;
+  onAudioFormat?: (sampleRate: number, channels: number) => void;
+  onAudioPacket?: (payload: Uint8Array) => void;
+  onChatMessage?: (text: string) => void;
+  onFileDir?: (dir: RemoteFileDir) => void;
+  onFileDownloadStart?: (id: number, size: number) => void;
+  onFileUploadReady?: (id: number) => void;
+  onFileBlock?: (id: number, blkId: number, data: Uint8Array) => void;
+  onFileDone?: (id: number, fileNum: number) => void;
+  onFileError?: (id: number, error: string) => void;
 };
 
 const PKT_VIDEO = 0x01;
 const PKT_CURSOR_DATA = 0x02;
 const PKT_CURSOR_POS = 0x03;
+const PKT_AUDIO = 0x04;
+const PKT_FILE_BLOCK = 0x05;
+const PKT_FILE_UPLOAD_CHUNK = 0x06;
 
 function rgbaToDataUrl(width: number, height: number, raw: Uint8Array): string | null {
   if (typeof document === "undefined" || width <= 0 || height <= 0) return null;
@@ -168,6 +194,49 @@ export class RemoteSessionClient {
         }
         break;
       }
+      case "audio_format": {
+        const sr = Number(msg.sample_rate ?? 48000);
+        const ch = Number(msg.channels ?? 2);
+        this.callbacks.onAudioFormat?.(sr, ch);
+        break;
+      }
+      case "chat": {
+        if (typeof msg.text === "string") {
+          this.callbacks.onChatMessage?.(msg.text);
+        }
+        break;
+      }
+      case "file_dir": {
+        if (msg.dir) {
+          this.callbacks.onFileDir?.(msg.dir as RemoteFileDir);
+        }
+        break;
+      }
+      case "file_download_start": {
+        this.callbacks.onFileDownloadStart?.(
+          Number(msg.id ?? 0),
+          Number(msg.size ?? 0),
+        );
+        break;
+      }
+      case "file_upload_ready": {
+        this.callbacks.onFileUploadReady?.(Number(msg.id ?? 0));
+        break;
+      }
+      case "file_done": {
+        this.callbacks.onFileDone?.(
+          Number(msg.id ?? 0),
+          Number(msg.file_num ?? 0),
+        );
+        break;
+      }
+      case "file_error": {
+        this.callbacks.onFileError?.(
+          Number(msg.id ?? 0),
+          typeof msg.error === "string" ? msg.error : "Erro na transferência de arquivos.",
+        );
+        break;
+      }
     }
   }
 
@@ -204,6 +273,18 @@ export class RemoteSessionClient {
       const x = view.getInt32(1, false);
       const y = view.getInt32(5, false);
       this.callbacks.onCursorPosition?.(x, y);
+      return;
+    }
+
+    if (kind === PKT_AUDIO && buf.byteLength > 1) {
+      this.callbacks.onAudioPacket?.(new Uint8Array(buf, 1));
+      return;
+    }
+
+    if (kind === PKT_FILE_BLOCK && buf.byteLength >= 9) {
+      const jobId = view.getInt32(1, false);
+      const blkId = view.getUint32(5, false);
+      this.callbacks.onFileBlock?.(jobId, blkId, new Uint8Array(buf, 9));
     }
   }
 
@@ -255,6 +336,55 @@ export class RemoteSessionClient {
 
   sendClipboard(text: string) {
     this.sendJson({ type: "clipboard", text });
+  }
+
+  sendChat(text: string) {
+    this.sendJson({ type: "chat", text });
+  }
+
+  setAudioEnabled(enabled: boolean) {
+    this.sendJson({ type: "audio", enabled });
+  }
+
+  listRemoteDir(path: string, includeHidden = false) {
+    this.sendJson({ type: "file_list", path, include_hidden: includeHidden });
+  }
+
+  downloadRemoteFile(id: number, path: string) {
+    this.sendJson({ type: "file_download", id, path });
+  }
+
+  startUploadFile(id: number, path: string, size: number, modifiedTime = 0) {
+    this.sendJson({
+      type: "file_upload_start",
+      id,
+      path,
+      size,
+      modified_time: modifiedTime,
+    });
+  }
+
+  sendUploadChunk(id: number, blkId: number, chunk: Uint8Array) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const out = new Uint8Array(9 + chunk.byteLength);
+    const view = new DataView(out.buffer);
+    view.setUint8(0, PKT_FILE_UPLOAD_CHUNK);
+    view.setInt32(1, id, false);
+    view.setUint32(5, blkId, false);
+    out.set(chunk, 9);
+    this.ws.send(out.buffer);
+  }
+
+  finishUploadFile(id: number) {
+    this.sendJson({ type: "file_upload_end", id });
+  }
+
+  createRemoteDir(id: number, path: string) {
+    this.sendJson({ type: "file_mkdir", id, path });
+  }
+
+  deleteRemoteFile(id: number, path: string, isDir: boolean) {
+    this.sendJson({ type: "file_delete", id, path, is_dir: isDir });
   }
 
   switchDisplay(display: number) {

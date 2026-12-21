@@ -18,14 +18,87 @@ import {
   RemoteSessionClient,
   type CursorShape,
   type PeerInfoPayload,
+  type RemoteFileDir,
+  type RemoteFileEntry,
   type SessionState,
 } from "@/lib/remote-session";
+import {
+  isWebAudioCodecsSupported,
+  RemoteAudioPlayer,
+} from "@/lib/audio-player";
 import {
   isWebCodecsSupported,
   RemoteVideoDecoder,
 } from "@/lib/video-decoder";
 
 const RECENT_KEY = "rdp_web_recent_peers";
+const UPLOAD_CHUNK_SIZE = 64 * 1024;
+
+type ChatEntry = {
+  id: number;
+  sender: "operator" | "remote";
+  text: string;
+  ts: string;
+};
+
+type DownloadJob = {
+  id: number;
+  name: string;
+  expectedSize: number;
+  receivedBytes: number;
+  chunks: Uint8Array[];
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDuration(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function pathSepFor(path: string): string {
+  return path.includes("\\") || /^[A-Za-z]:/.test(path) ? "\\" : "/";
+}
+
+function joinRemotePath(base: string, entry: RemoteFileEntry): string {
+  if (!base) {
+    if (entry.type === "drive") {
+      return entry.name.endsWith("\\") ? entry.name : `${entry.name}\\`;
+    }
+    return entry.name;
+  }
+  const sep = pathSepFor(base);
+  const trimmed = base.endsWith(sep) ? base.slice(0, -1) : base;
+  return `${trimmed}${sep}${entry.name}`;
+}
+
+function joinRemoteName(base: string, name: string): string {
+  const sep = pathSepFor(base);
+  const trimmed = base.endsWith(sep) ? base.slice(0, -1) : base;
+  return trimmed ? `${trimmed}${sep}${name}` : name;
+}
+
+function parentRemotePath(path: string): string {
+  if (!path) return "";
+  const sep = pathSepFor(path);
+  const cleaned = path.endsWith(sep) && path.length > 1 ? path.slice(0, -1) : path;
+  if (/^[A-Za-z]:$/.test(cleaned)) return "";
+  const idx = cleaned.lastIndexOf(sep);
+  if (idx < 0) return "";
+  const parent = cleaned.slice(0, idx);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
+  return parent || (sep === "/" ? "/" : "");
+}
+
+function nowTimeLabel(): string {
+  return new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
 
 type RecentPeer = {
   rustdesk_id: string;
@@ -60,6 +133,21 @@ export function RemoteViewer({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const clientRef = useRef<RemoteSessionClient | null>(null);
   const decoderRef = useRef<RemoteVideoDecoder | null>(null);
+  const audioRef = useRef<RemoteAudioPlayer | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const downloadJobsRef = useRef<Map<number, DownloadJob>>(new Map());
+  const nextJobIdRef = useRef(1);
+  const nextChatIdRef = useRef(1);
+  const chatOpenRef = useRef(false);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadPendingRef = useRef<File | null>(null);
+  const uploadJobIdRef = useRef<number | null>(null);
+  const uploadStartedRef = useRef<number | null>(null);
+  const currentPathRef = useRef("");
+  const includeHiddenRef = useRef(false);
   const cursorMapRef = useRef<Map<string, CursorShape>>(new Map());
   const lastMoveSentRef = useRef(0);
   const activeDisplayRef = useRef(0);
@@ -100,6 +188,24 @@ export function RemoteViewer({
   const [remoteClipboardToast, setRemoteClipboardToast] = useState<string | null>(null);
   const [attemptCounter, setAttemptCounter] = useState(0);
 
+  // Fase 6: Audio, Recording, Chat, File Transfer
+  const [audioSupported] = useState(() => isWebAudioCodecsSupported());
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [activeDrawer, setActiveDrawer] = useState<"chat" | "files" | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatEntry[]>([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatUnread, setChatUnread] = useState(0);
+  const [remoteDir, setRemoteDir] = useState<RemoteFileDir | null>(null);
+  const [pathInput, setPathInput] = useState("");
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [fileStatus, setFileStatus] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const [transferProgress, setTransferProgress] = useState<string | null>(null);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [includeHidden, setIncludeHidden] = useState(false);
+
   useEffect(() => {
     activeDisplayRef.current = activeDisplay;
   }, [activeDisplay]);
@@ -117,8 +223,58 @@ export function RemoteViewer({
   }, [sessionState]);
 
   useEffect(() => {
-    modalOpenRef.current = clipboardModalOpen || sessionState === "auth_required";
-  }, [clipboardModalOpen, sessionState]);
+    modalOpenRef.current =
+      clipboardModalOpen ||
+      sessionState === "auth_required" ||
+      activeDrawer !== null;
+    chatOpenRef.current = activeDrawer === "chat";
+  }, [clipboardModalOpen, sessionState, activeDrawer]);
+
+  useEffect(() => {
+    currentPathRef.current = remoteDir?.path ?? "";
+  }, [remoteDir]);
+
+  useEffect(() => {
+    includeHiddenRef.current = includeHidden;
+  }, [includeHidden]);
+
+  const streamUploadFile = useCallback(async (id: number, file: File) => {
+    if (uploadStartedRef.current === id) return;
+    uploadStartedRef.current = id;
+    try {
+      let blkId = 0;
+      let sent = 0;
+      while (sent < file.size) {
+        const slice = await file.slice(sent, sent + UPLOAD_CHUNK_SIZE).arrayBuffer();
+        clientRef.current?.sendUploadChunk(id, blkId++, new Uint8Array(slice));
+        sent += slice.byteLength;
+        const pct = file.size > 0 ? Math.min(100, Math.round((sent / file.size) * 100)) : 100;
+        setTransferProgress(`Enviando ${file.name} (${pct}%)`);
+      }
+      clientRef.current?.finishUploadFile(id);
+      uploadJobIdRef.current = null;
+      uploadPendingRef.current = null;
+      uploadStartedRef.current = null;
+      setTransferProgress(null);
+      setFileStatus({ kind: "info", text: `Upload enviado: ${file.name}` });
+      setTimeout(() => {
+        setFilesLoading(true);
+        clientRef.current?.listRemoteDir(currentPathRef.current, includeHiddenRef.current);
+      }, 400);
+    } catch {
+      uploadJobIdRef.current = null;
+      uploadPendingRef.current = null;
+      uploadStartedRef.current = null;
+      setTransferProgress(null);
+      setFileStatus({ kind: "error", text: `Falha ao enviar ${file.name}` });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeDrawer === "chat") {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [chatMessages, activeDrawer]);
 
   useEffect(() => {
     function onFsChange() {
@@ -167,6 +323,9 @@ export function RemoteViewer({
     decoder.attachCanvas(canvasRef.current);
     decoderRef.current = decoder;
 
+    const audio = new RemoteAudioPlayer();
+    audioRef.current = audio;
+
     const client = new RemoteSessionClient({
       onState: (next, msg) => {
         if (cancelled) return;
@@ -180,7 +339,17 @@ export function RemoteViewer({
       },
       onPeerInfo: (info, isSecured) => {
         if (cancelled) return;
-        setPeer(info);
+        setPeer((prev) => {
+          if (!prev) return info;
+          // RustDesk 1.4.9 sends partial peer_info updates with empty metadata strings
+          return {
+            ...info,
+            hostname: info.hostname || prev.hostname,
+            username: info.username || prev.username,
+            platform: info.platform || prev.platform,
+            version: info.version || prev.version,
+          };
+        });
         setSecured(isSecured);
         setActiveDisplay(info.current_display);
         if (info.hostname && !displayName) {
@@ -210,6 +379,96 @@ export function RemoteViewer({
       },
       onLatency: (rtt) => {
         if (!cancelled) setLatencyMs(rtt);
+      },
+      onAudioFormat: (sr, ch) => {
+        audio.configure(sr, ch);
+      },
+      onAudioPacket: (payload) => {
+        audio.decodePacket(payload);
+      },
+      onChatMessage: (text) => {
+        if (cancelled) return;
+        const id = nextChatIdRef.current++;
+        setChatMessages((prev) => [
+          ...prev,
+          { id, sender: "remote", text, ts: nowTimeLabel() },
+        ]);
+        if (!chatOpenRef.current) {
+          setChatUnread((c) => c + 1);
+        }
+      },
+      onFileDir: (dir) => {
+        if (cancelled) return;
+        setFilesLoading(false);
+        setRemoteDir(dir);
+        setPathInput(dir.path);
+        setFileStatus(null);
+      },
+      onFileDownloadStart: (id, size) => {
+        const job = downloadJobsRef.current.get(id);
+        if (job) {
+          job.expectedSize = size;
+          setTransferProgress(`Baixando ${job.name}...`);
+        }
+      },
+      onFileUploadReady: (id) => {
+        if (uploadJobIdRef.current === id && uploadPendingRef.current) {
+          void streamUploadFile(id, uploadPendingRef.current);
+        }
+      },
+      onFileBlock: (id, _blkId, data) => {
+        const job = downloadJobsRef.current.get(id);
+        if (!job) return;
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        job.chunks.push(copy);
+        job.receivedBytes += copy.byteLength;
+        if (job.expectedSize > 0) {
+          const pct = Math.min(100, Math.round((job.receivedBytes / job.expectedSize) * 100));
+          setTransferProgress(`Baixando ${job.name} (${pct}%)`);
+        } else {
+          setTransferProgress(`Baixando ${job.name} (${formatBytes(job.receivedBytes)})`);
+        }
+      },
+      onFileDone: (id) => {
+        if (cancelled) return;
+        const dl = downloadJobsRef.current.get(id);
+        if (dl) {
+          downloadJobsRef.current.delete(id);
+          const blob = new Blob(dl.chunks as BlobPart[], { type: "application/octet-stream" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = dl.name;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          setTransferProgress(null);
+          setFileStatus({ kind: "info", text: `Download concluído: ${dl.name}` });
+          return;
+        }
+        if (uploadJobIdRef.current === id) {
+          uploadJobIdRef.current = null;
+          uploadPendingRef.current = null;
+          uploadStartedRef.current = null;
+          setTransferProgress(null);
+          setFileStatus({ kind: "info", text: "Upload concluído." });
+          clientRef.current?.listRemoteDir(currentPathRef.current, includeHiddenRef.current);
+        } else {
+          setFilesLoading(true);
+          clientRef.current?.listRemoteDir(currentPathRef.current, includeHiddenRef.current);
+        }
+      },
+      onFileError: (id, error) => {
+        if (cancelled) return;
+        setFilesLoading(false);
+        setTransferProgress(null);
+        downloadJobsRef.current.delete(id);
+        if (uploadJobIdRef.current === id) {
+          uploadJobIdRef.current = null;
+          uploadPendingRef.current = null;
+          uploadStartedRef.current = null;
+        }
+        setFileStatus({ kind: "error", text: error });
       },
     });
     clientRef.current = client;
@@ -248,10 +507,20 @@ export function RemoteViewer({
 
     return () => {
       cancelled = true;
+      if (recordTimerRef.current) {
+        clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      recorderRef.current = null;
       client.disconnect();
       decoder.destroy();
+      audio.destroy();
       clientRef.current = null;
       decoderRef.current = null;
+      audioRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deviceId, rustdeskId, displayName, attemptCounter, webCodecsOk]);
@@ -269,8 +538,19 @@ export function RemoteViewer({
   }, []);
 
   useEffect(() => {
+    function isTypingTarget(target: EventTarget | null): boolean {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable;
+    }
     function onKeyDown(e: KeyboardEvent) {
-      if (stateRef.current !== "connected" || viewOnlyRef.current || modalOpenRef.current) {
+      if (
+        stateRef.current !== "connected" ||
+        viewOnlyRef.current ||
+        modalOpenRef.current ||
+        isTypingTarget(e.target)
+      ) {
         return;
       }
       const cmd = mapKeyboardEventToCommand(e, true);
@@ -280,7 +560,12 @@ export function RemoteViewer({
       }
     }
     function onKeyUp(e: KeyboardEvent) {
-      if (stateRef.current !== "connected" || viewOnlyRef.current || modalOpenRef.current) {
+      if (
+        stateRef.current !== "connected" ||
+        viewOnlyRef.current ||
+        modalOpenRef.current ||
+        isTypingTarget(e.target)
+      ) {
         return;
       }
       const cmd = mapKeyboardEventToCommand(e, false);
@@ -421,7 +706,192 @@ export function RemoteViewer({
     setAttemptCounter((c) => c + 1);
   }
 
+  function stopRecording() {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    }
+    setIsRecording(false);
+    setRecordSeconds(0);
+  }
+
+  function handleToggleRecord() {
+    if (isRecording) {
+      stopRecording();
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas || canvas.width === 0 || typeof MediaRecorder === "undefined") return;
+    try {
+      const stream = canvas.captureStream(30);
+      const audioStream = audioRef.current?.getMediaStream();
+      if (audioStream) {
+        for (const track of audioStream.getAudioTracks()) {
+          stream.addTrack(track);
+        }
+      }
+      const candidates = [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm",
+      ];
+      const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m));
+      const rec = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      rec.onstop = () => {
+        const blob = new Blob(recordedChunksRef.current, { type: "video/webm" });
+        recordedChunksRef.current = [];
+        if (blob.size > 0) {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `rustdesk-${targetLabel.replace(/[^a-zA-Z0-9_-]/g, "_")}-${Date.now()}.webm`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+        }
+      };
+      rec.start(1000);
+      recorderRef.current = rec;
+      setRecordSeconds(0);
+      setIsRecording(true);
+      recordTimerRef.current = setInterval(() => {
+        setRecordSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      stopRecording();
+    }
+  }
+
+  async function handleToggleAudio() {
+    const player = audioRef.current;
+    if (!player) return;
+    if (audioEnabled) {
+      player.disable();
+      clientRef.current?.setAudioEnabled(false);
+      setAudioEnabled(false);
+      return;
+    }
+    const ok = await player.enable();
+    if (ok) {
+      clientRef.current?.setAudioEnabled(true);
+      setAudioEnabled(true);
+    }
+  }
+
+  function handleToggleDrawer(drawer: "chat" | "files") {
+    if (activeDrawer === drawer) {
+      setActiveDrawer(null);
+      return;
+    }
+    setActiveDrawer(drawer);
+    if (drawer === "chat") {
+      setChatUnread(0);
+    } else if (drawer === "files" && sessionState === "connected" && !remoteDir) {
+      setFilesLoading(true);
+      setFileStatus(null);
+      clientRef.current?.listRemoteDir("", includeHidden);
+    }
+  }
+
+  function handleSendChat(e: React.FormEvent) {
+    e.preventDefault();
+    const text = chatDraft.trim();
+    if (!text) return;
+    clientRef.current?.sendChat(text);
+    const id = nextChatIdRef.current++;
+    setChatMessages((prev) => [
+      ...prev,
+      { id, sender: "operator", text, ts: nowTimeLabel() },
+    ]);
+    setChatDraft("");
+  }
+
+  function requestDir(path: string, hidden = includeHidden) {
+    setFilesLoading(true);
+    setFileStatus(null);
+    clientRef.current?.listRemoteDir(path, hidden);
+  }
+
+  function handleDownloadFile(entry: RemoteFileEntry) {
+    const fullPath = joinRemotePath(currentPathRef.current, entry);
+    const id = nextJobIdRef.current++;
+    downloadJobsRef.current.set(id, {
+      id,
+      name: entry.name,
+      expectedSize: entry.size,
+      receivedBytes: 0,
+      chunks: [],
+    });
+    setTransferProgress(`Solicitando ${entry.name}...`);
+    setFileStatus(null);
+    clientRef.current?.downloadRemoteFile(id, fullPath);
+  }
+
+  function handleUploadSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!currentPathRef.current) {
+      setFileStatus({ kind: "error", text: "Abra uma pasta remota antes de enviar arquivos." });
+      return;
+    }
+    const dest = joinRemoteName(currentPathRef.current, file.name);
+    const id = nextJobIdRef.current++;
+    uploadJobIdRef.current = id;
+    uploadPendingRef.current = file;
+    setFileStatus(null);
+    setTransferProgress(`Iniciando upload de ${file.name}...`);
+    clientRef.current?.startUploadFile(
+      id,
+      dest,
+      file.size,
+      Math.floor(file.lastModified / 1000),
+    );
+    // Start streaming immediately after request; if peer emits Digest we'll avoid double-send
+    setTimeout(() => {
+      if (uploadJobIdRef.current === id && uploadPendingRef.current === file) {
+        void streamUploadFile(id, file);
+      }
+    }, 350);
+  }
+
+  function handleCreateFolder(e: React.FormEvent) {
+    e.preventDefault();
+    const name = newFolderName.trim();
+    if (!name || !currentPathRef.current) return;
+    const id = nextJobIdRef.current++;
+    const full = joinRemoteName(currentPathRef.current, name);
+    clientRef.current?.createRemoteDir(id, full);
+    setNewFolderName("");
+    setNewFolderOpen(false);
+    setTimeout(() => requestDir(currentPathRef.current), 300);
+  }
+
+  function handleDeleteEntry(entry: RemoteFileEntry) {
+    const isDir = entry.type === "dir" || entry.type === "dir_link";
+    if (!window.confirm(`Excluir "${entry.name}"${isDir ? " e seu conteúdo" : ""} no host remoto?`)) {
+      return;
+    }
+    const id = nextJobIdRef.current++;
+    const full = joinRemotePath(currentPathRef.current, entry);
+    clientRef.current?.deleteRemoteFile(id, full, isDir);
+    setTimeout(() => requestDir(currentPathRef.current), 300);
+  }
+
   function handleDisconnect() {
+    if (isRecording) stopRecording();
+    audioRef.current?.disable();
+    setAudioEnabled(false);
     clientRef.current?.disconnect();
     setSessionState("closed");
     setStatusMessage("Sessão encerrada pelo operador.");
@@ -679,6 +1149,85 @@ export function RemoteViewer({
           </div>
 
           <button
+            onClick={handleToggleAudio}
+            disabled={!audioSupported || sessionState !== "connected"}
+            title={
+              !audioSupported
+                ? "Navegador sem suporte a AudioDecoder (Opus)"
+                : audioEnabled
+                  ? "Silenciar áudio remoto"
+                  : "Ativar áudio remoto (Opus)"
+            }
+            className={`p-1.5 rounded-lg border transition-colors disabled:opacity-40 ${
+              audioEnabled
+                ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                : "text-slate-300 hover:text-white hover:bg-slate-800 border-slate-700/80"
+            }`}
+          >
+            {audioEnabled ? (
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" />
+              </svg>
+            ) : (
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                <line x1="23" y1="9" x2="17" y2="15" />
+                <line x1="17" y1="9" x2="23" y2="15" />
+              </svg>
+            )}
+          </button>
+
+          <button
+            onClick={handleToggleRecord}
+            disabled={sessionState !== "connected" || !hasFirstFrame}
+            title={isRecording ? "Parar gravação e baixar .webm" : "Gravar sessão (.webm)"}
+            className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-40 ${
+              isRecording
+                ? "bg-red-600/25 text-red-300 border-red-500/50 animate-pulse"
+                : "text-slate-300 hover:text-white hover:bg-slate-800 border-slate-700/80"
+            }`}
+          >
+            <span className={`h-2 w-2 rounded-full ${isRecording ? "bg-red-500" : "bg-slate-400"}`} />
+            <span>{isRecording ? formatDuration(recordSeconds) : "REC"}</span>
+          </button>
+
+          <button
+            onClick={() => handleToggleDrawer("chat")}
+            disabled={sessionState !== "connected"}
+            title="Chat da sessão"
+            className={`relative p-1.5 rounded-lg border transition-colors disabled:opacity-40 ${
+              activeDrawer === "chat"
+                ? "bg-blue-600/25 text-blue-300 border-blue-500/50"
+                : "text-slate-300 hover:text-white hover:bg-slate-800 border-slate-700/80"
+            }`}
+          >
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            {chatUnread > 0 && activeDrawer !== "chat" && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-[10px] font-bold text-white flex items-center justify-center">
+                {chatUnread}
+              </span>
+            )}
+          </button>
+
+          <button
+            onClick={() => handleToggleDrawer("files")}
+            disabled={sessionState !== "connected"}
+            title="Transferência de arquivos"
+            className={`p-1.5 rounded-lg border transition-colors disabled:opacity-40 ${
+              activeDrawer === "files"
+                ? "bg-blue-600/25 text-blue-300 border-blue-500/50"
+                : "text-slate-300 hover:text-white hover:bg-slate-800 border-slate-700/80"
+            }`}
+          >
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+
+          <button
             onClick={handleScreenshot}
             title="Capturar screenshot (.png)"
             className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-700/80 transition-colors"
@@ -931,6 +1480,250 @@ export function RemoteViewer({
               ✕
             </button>
           </div>
+        )}
+
+        {/* Chat side drawer */}
+        {activeDrawer === "chat" && (
+          <aside
+            className="absolute top-0 right-0 bottom-0 w-80 max-w-full bg-slate-900 border-l border-slate-800 flex flex-col z-40 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-11 px-3 border-b border-slate-800 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-200">Chat em sessão</span>
+              <button
+                onClick={() => setActiveDrawer(null)}
+                className="text-slate-400 hover:text-white text-xs px-1.5 py-0.5"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {chatMessages.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center mt-8">
+                  Envie uma mensagem para conversar com o usuário do host remoto.
+                </p>
+              ) : (
+                chatMessages.map((m) => (
+                  <div
+                    key={m.id}
+                    className={`flex flex-col ${m.sender === "operator" ? "items-end" : "items-start"}`}
+                  >
+                    <div
+                      className={`max-w-[85%] rounded-xl px-3 py-2 text-xs break-words ${
+                        m.sender === "operator"
+                          ? "bg-blue-600 text-white"
+                          : "bg-slate-800 text-slate-100"
+                      }`}
+                    >
+                      {m.text}
+                    </div>
+                    <span className="text-[10px] text-slate-500 mt-0.5 px-1">
+                      {m.sender === "operator" ? "Você" : targetLabel} · {m.ts}
+                    </span>
+                  </div>
+                ))
+              )}
+              <div ref={chatEndRef} />
+            </div>
+            <form onSubmit={handleSendChat} className="p-2.5 border-t border-slate-800 flex gap-2">
+              <input
+                type="text"
+                value={chatDraft}
+                onChange={(e) => setChatDraft(e.target.value)}
+                placeholder="Digite uma mensagem..."
+                className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-xs font-semibold text-white"
+              >
+                Enviar
+              </button>
+            </form>
+          </aside>
+        )}
+
+        {/* File transfer side drawer */}
+        {activeDrawer === "files" && (
+          <aside
+            className="absolute top-0 right-0 bottom-0 w-96 max-w-full bg-slate-900 border-l border-slate-800 flex flex-col z-40 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-11 px-3 border-b border-slate-800 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-200">Arquivos remotos</span>
+              <button
+                onClick={() => setActiveDrawer(null)}
+                className="text-slate-400 hover:text-white text-xs px-1.5 py-0.5"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-2.5 border-b border-slate-800 space-y-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  requestDir(pathInput.trim());
+                }}
+                className="flex gap-1.5"
+              >
+                <button
+                  type="button"
+                  title="Pasta acima"
+                  onClick={() => requestDir(parentRemotePath(currentPathRef.current))}
+                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+                >
+                  ↑
+                </button>
+                <input
+                  type="text"
+                  value={pathInput}
+                  onChange={(e) => setPathInput(e.target.value)}
+                  placeholder="Ex: C:\\Users ou vazio para drives"
+                  className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  title="Atualizar"
+                  onClick={() => requestDir(currentPathRef.current)}
+                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+                >
+                  ↻
+                </button>
+              </form>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={!remoteDir?.path}
+                    className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-[11px] font-semibold text-white"
+                  >
+                    Upload
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewFolderOpen((v) => !v)}
+                    disabled={!remoteDir?.path}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-[11px] text-slate-200"
+                  >
+                    Nova pasta
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={handleUploadSelected}
+                  />
+                </div>
+                <label className="flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeHidden}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setIncludeHidden(next);
+                      requestDir(currentPathRef.current, next);
+                    }}
+                  />
+                  Ocultos
+                </label>
+              </div>
+              {newFolderOpen && (
+                <form onSubmit={handleCreateFolder} className="flex gap-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="Nome da nova pasta"
+                    className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs text-white"
+                  >
+                    Criar
+                  </button>
+                </form>
+              )}
+              {transferProgress && (
+                <p className="text-[11px] text-blue-300 bg-blue-500/10 border border-blue-500/20 rounded-lg px-2.5 py-1">
+                  {transferProgress}
+                </p>
+              )}
+              {fileStatus && (
+                <p
+                  className={`text-[11px] rounded-lg px-2.5 py-1 border ${
+                    fileStatus.kind === "error"
+                      ? "text-red-300 bg-red-500/10 border-red-500/20"
+                      : "text-emerald-300 bg-emerald-500/10 border-emerald-500/20"
+                  }`}
+                >
+                  {fileStatus.text}
+                </p>
+              )}
+            </div>
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
+              {filesLoading ? (
+                <p className="text-xs text-slate-400 text-center py-8">Carregando...</p>
+              ) : !remoteDir || remoteDir.entries.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center py-8">Pasta vazia.</p>
+              ) : (
+                remoteDir.entries.map((entry) => {
+                  const isFolder =
+                    entry.type === "dir" || entry.type === "dir_link" || entry.type === "drive";
+                  return (
+                    <div
+                      key={`${entry.type}:${entry.name}`}
+                      className="px-3 py-2 flex items-center gap-2 hover:bg-slate-800/60 text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isFolder) {
+                            requestDir(joinRemotePath(currentPathRef.current, entry));
+                          } else {
+                            handleDownloadFile(entry);
+                          }
+                        }}
+                        className="flex-1 min-w-0 text-left flex items-center gap-2"
+                      >
+                        <span className="text-slate-400 flex-shrink-0">
+                          {entry.type === "drive" ? "💾" : isFolder ? "📁" : "📄"}
+                        </span>
+                        <span className="truncate text-slate-100">{entry.name}</span>
+                      </button>
+                      {!isFolder && (
+                        <span className="text-[10px] text-slate-500 flex-shrink-0">
+                          {formatBytes(entry.size)}
+                        </span>
+                      )}
+                      {!isFolder && (
+                        <button
+                          type="button"
+                          title="Baixar arquivo"
+                          onClick={() => handleDownloadFile(entry)}
+                          className="text-blue-400 hover:text-blue-300 text-xs px-1"
+                        >
+                          ↓
+                        </button>
+                      )}
+                      {entry.type !== "drive" && (
+                        <button
+                          type="button"
+                          title="Excluir"
+                          onClick={() => handleDeleteEntry(entry)}
+                          className="text-red-400 hover:text-red-300 text-xs px-1"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
         )}
       </div>
     </div>

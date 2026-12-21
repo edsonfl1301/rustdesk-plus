@@ -1,11 +1,17 @@
 //! Builders translating web JSON input/control commands into RustDesk Protobuf `Message`s.
 use anyhow::{bail, Result};
+use std::io::Read;
 
 use super::proto::{
-    self, key_event, message, misc, option_message::BoolOption, CaptureDisplays, Clipboard,
-    ClipboardFormat, ControlKey, ImageQuality, KeyEvent, KeyboardMode, Message, Misc, MouseEvent,
-    OptionMessage, TestDelay,
+    self, file_action, file_response, file_transfer_send_confirm_request, key_event, message, misc,
+    option_message::BoolOption, CaptureDisplays, ChatMessage, Clipboard, ClipboardFormat,
+    ControlKey, FileAction, FileDirCreate, FileEntry, FileRemoveDir, FileRemoveFile,
+    FileResponse, FileTransferBlock, FileTransferDone, FileTransferReceiveRequest,
+    FileTransferSendConfirmRequest, FileTransferSendRequest, FileType, ImageQuality, KeyEvent,
+    KeyboardMode, Message, Misc, MouseEvent, OptionMessage, ReadDir, TestDelay,
 };
+
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 pub const MOUSE_TYPE_MOVE: i32 = 0;
 pub const MOUSE_TYPE_DOWN: i32 = 1;
@@ -241,6 +247,199 @@ pub fn build_test_delay_echo(t: TestDelay) -> Message {
     }
 }
 
+pub fn build_audio_option(disable_audio: bool) -> Message {
+    Message {
+        union: Some(message::Union::Misc(Misc {
+            union: Some(misc::Union::Option(OptionMessage {
+                disable_audio: opt_bool(Some(disable_audio)),
+                ..Default::default()
+            })),
+        })),
+    }
+}
+
+pub fn build_chat_message(text: &str) -> Message {
+    Message {
+        union: Some(message::Union::Misc(Misc {
+            union: Some(misc::Union::ChatMessage(ChatMessage {
+                text: text.to_string(),
+            })),
+        })),
+    }
+}
+
+pub fn build_file_read_dir(path: &str, include_hidden: bool) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::ReadDir(ReadDir {
+                path: path.to_string(),
+                include_hidden,
+            })),
+        })),
+    }
+}
+
+pub fn build_file_send_request(job_id: i32, path: &str) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::Send(FileTransferSendRequest {
+                id: job_id,
+                path: path.to_string(),
+                include_hidden: true,
+                file_num: 0,
+                file_type: 0,
+            })),
+        })),
+    }
+}
+
+pub fn build_file_send_confirm(job_id: i32, file_num: i32, offset_blk: u32) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::SendConfirm(
+                FileTransferSendConfirmRequest {
+                    id: job_id,
+                    file_num,
+                    union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(
+                        offset_blk,
+                    )),
+                },
+            )),
+        })),
+    }
+}
+
+pub fn build_file_receive_request(
+    job_id: i32,
+    path: &str,
+    size: u64,
+    modified_time: u64,
+) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::Receive(FileTransferReceiveRequest {
+                id: job_id,
+                path: path.to_string(),
+                files: vec![FileEntry {
+                    entry_type: FileType::File as i32,
+                    name: String::new(),
+                    is_hidden: false,
+                    size,
+                    modified_time,
+                }],
+                file_num: 0,
+                total_size: size,
+            })),
+        })),
+    }
+}
+
+pub fn build_file_block(job_id: i32, file_num: i32, blk_id: u32, data: Vec<u8>) -> Message {
+    Message {
+        union: Some(message::Union::FileResponse(FileResponse {
+            union: Some(file_response::Union::Block(FileTransferBlock {
+                id: job_id,
+                file_num,
+                data,
+                compressed: false,
+                blk_id,
+            })),
+        })),
+    }
+}
+
+pub fn build_file_done(job_id: i32, file_num: i32) -> Message {
+    Message {
+        union: Some(message::Union::FileResponse(FileResponse {
+            union: Some(file_response::Union::Done(FileTransferDone {
+                id: job_id,
+                file_num,
+            })),
+        })),
+    }
+}
+
+pub fn build_file_create_dir(job_id: i32, path: &str) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::Create(FileDirCreate {
+                id: job_id,
+                path: path.to_string(),
+            })),
+        })),
+    }
+}
+
+pub fn build_file_remove_file(job_id: i32, path: &str) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::RemoveFile(FileRemoveFile {
+                id: job_id,
+                path: path.to_string(),
+                file_num: 0,
+            })),
+        })),
+    }
+}
+
+pub fn build_file_remove_dir(job_id: i32, path: &str, recursive: bool) -> Message {
+    Message {
+        union: Some(message::Union::FileAction(FileAction {
+            union: Some(file_action::Union::RemoveDir(FileRemoveDir {
+                id: job_id,
+                path: path.to_string(),
+                recursive,
+            })),
+        })),
+    }
+}
+
+pub fn file_dir_to_json(dir: &proto::FileDirectory) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = dir
+        .entries
+        .iter()
+        .map(|e| {
+            let kind = match FileType::try_from(e.entry_type) {
+                Ok(FileType::Dir) => "dir",
+                Ok(FileType::DirLink) => "dir_link",
+                Ok(FileType::DirDrive) => "drive",
+                Ok(FileType::File) => "file",
+                Ok(FileType::FileLink) => "file_link",
+                Err(_) => "file",
+            };
+            serde_json::json!({
+                "name": e.name,
+                "type": kind,
+                "is_hidden": e.is_hidden,
+                "size": e.size,
+                "modified_time": e.modified_time,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": dir.id,
+        "path": dir.path,
+        "entries": entries,
+    })
+}
+
+pub fn decompress_zstd(data: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = ruzstd::StreamingDecoder::new(data)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > MAX_DECOMPRESSED_BYTES {
+            bail!("decompressed payload exceeded safety limit");
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
 pub fn peer_info_to_json(pi: &proto::PeerInfo) -> serde_json::Value {
     let displays: Vec<serde_json::Value> = pi
         .displays
@@ -368,5 +567,47 @@ mod tests {
             }
             _ => panic!("expected Misc::Option"),
         }
+    }
+
+    #[test]
+    fn chat_audio_and_file_builders_encode_expected_variants() {
+        match build_chat_message("oi").union {
+            Some(message::Union::Misc(Misc {
+                union: Some(misc::Union::ChatMessage(c)),
+            })) => assert_eq!(c.text, "oi"),
+            _ => panic!("expected ChatMessage"),
+        }
+
+        match build_audio_option(false).union {
+            Some(message::Union::Misc(Misc {
+                union: Some(misc::Union::Option(o)),
+            })) => assert_eq!(o.disable_audio, BoolOption::No as i32),
+            _ => panic!("expected audio OptionMessage"),
+        }
+
+        match build_file_send_request(7, "C:\\temp\\a.txt").union {
+            Some(message::Union::FileAction(FileAction {
+                union: Some(file_action::Union::Send(s)),
+            })) => {
+                assert_eq!(s.id, 7);
+                assert_eq!(s.path, "C:\\temp\\a.txt");
+            }
+            _ => panic!("expected FileAction::Send"),
+        }
+
+        let dir = proto::FileDirectory {
+            id: 0,
+            path: "C:\\".to_string(),
+            entries: vec![proto::FileEntry {
+                entry_type: FileType::DirDrive as i32,
+                name: "C:".to_string(),
+                is_hidden: false,
+                size: 0,
+                modified_time: 100,
+            }],
+        };
+        let j = file_dir_to_json(&dir);
+        assert_eq!(j["entries"][0]["type"], "drive");
+        assert_eq!(j["entries"][0]["name"], "C:");
     }
 }
