@@ -350,6 +350,7 @@ export function RemoteViewer({
             username: info.username || prev.username,
             platform: info.platform || prev.platform,
             version: info.version || prev.version,
+            displays: info.displays.length > 0 ? info.displays : prev.displays,
           };
         });
         setSecured(isSecured);

@@ -1,6 +1,7 @@
 //! RustDesk BytesCodec variable-length framing (1–4 byte little-endian header).
 //! Reference: hbb_common/src/bytes_codec.rs.
 use anyhow::{bail, ensure, Result};
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
@@ -37,36 +38,76 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) 
     Ok(())
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max_size: usize,
-) -> Result<Option<Vec<u8>>> {
+/// Attempts to decode a single framed payload from `buf` without consuming
+/// any bytes unless the entire header + payload are already buffered.
+pub fn try_decode_frame(buf: &mut BytesMut, max_size: usize) -> Result<Option<Vec<u8>>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let width = (buf[0] & 3) as usize + 1;
+    if buf.len() < width {
+        return Ok(None);
+    }
     let mut hdr = [0u8; 4];
-    match reader.read_exact(&mut hdr[..1]).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let width = (hdr[0] & 3) as usize + 1;
-    if width > 1 {
-        reader.read_exact(&mut hdr[1..width]).await?;
-    }
+    hdr[..width].copy_from_slice(&buf[..width]);
     let size = (u32::from_le_bytes(hdr) >> 2) as usize;
     ensure!(
         size <= max_size,
         "frame exceeds max size: {size} > {max_size}"
     );
-    let mut payload = vec![0u8; size];
-    if size > 0 {
-        reader.read_exact(&mut payload).await?;
+    let total = width + size;
+    if buf.len() < total {
+        buf.reserve(total - buf.len());
+        return Ok(None);
     }
-    Ok(Some(payload))
+    buf.advance(width);
+    Ok(Some(buf.split_to(size).to_vec()))
+}
+
+/// Cancel-safe frame reader backed by a persistent caller-owned `BytesMut`.
+///
+/// Safe to poll directly inside `tokio::select!`: `AsyncReadExt::read_buf`
+/// appends directly into `buf` and `try_decode_frame` only advances `buf`
+/// once a complete frame is available.
+pub async fn read_frame_buffered<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max_size: usize,
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        if let Some(frame) = try_decode_frame(buf, max_size)? {
+            return Ok(Some(frame));
+        }
+        if buf.capacity() - buf.len() < 4096 {
+            buf.reserve(8192);
+        }
+        let n = reader.read_buf(buf).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            bail!(
+                "unexpected EOF with {} trailing bytes in frame buffer",
+                buf.len()
+            );
+        }
+    }
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_size: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = BytesMut::new();
+    read_frame_buffered(reader, &mut buf, max_size).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rustdesk::crypto::StreamCipher;
     use std::io::Cursor;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn roundtrip_all_header_widths() {
@@ -105,5 +146,70 @@ mod tests {
         let encoded = encode_frame(&payload).unwrap();
         let mut cursor = Cursor::new(encoded);
         assert!(read_frame(&mut cursor, 50).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_safe_under_select_with_cipher() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let key = [7u8; 32];
+        let mut enc = StreamCipher::new_v0(key);
+        let mut dec = StreamCipher::new_v0(key);
+
+        let expected: Vec<Vec<u8>> = (0..120usize)
+            .map(|i| {
+                let len = match i % 6 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 63,
+                    3 => 512,
+                    4 => 16_384,
+                    _ => 120_000,
+                };
+                (0..len).map(|j| ((i * 31 + j) % 251) as u8).collect()
+            })
+            .collect();
+
+        let to_send = expected.clone();
+        let writer = tokio::spawn(async move {
+            for payload in to_send {
+                let ct = enc.encrypt(&payload).unwrap();
+                let framed = encode_frame(&ct).unwrap();
+                // Drip-feed in small chunks with yields so select! cancels mid-frame.
+                for chunk in framed.chunks(37) {
+                    tx.write_all(chunk).await.unwrap();
+                    tokio::time::sleep(Duration::from_micros(20)).await;
+                }
+            }
+            tx.shutdown().await.unwrap();
+        });
+
+        let mut read_buf = BytesMut::new();
+        let mut tick = tokio::time::interval(Duration::from_micros(50));
+        let mut received = Vec::with_capacity(expected.len());
+        let mut cancellations = 0usize;
+
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    cancellations += 1;
+                }
+                res = read_frame_buffered(&mut rx, &mut read_buf, DEFAULT_MAX_FRAME_SIZE) => {
+                    match res.expect("read_frame_buffered failed after select cancel") {
+                        Some(frame) => {
+                            let pt = dec.decrypt(&frame).expect("secretbox decryption failed");
+                            received.push(pt);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        writer.await.unwrap();
+        assert!(cancellations > 0, "expected select! cancellations mid-frame");
+        assert_eq!(received.len(), expected.len());
+        for (idx, (got, want)) in received.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "payload mismatch at frame {idx}");
+        }
     }
 }

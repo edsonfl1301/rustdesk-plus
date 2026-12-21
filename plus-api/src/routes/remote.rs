@@ -814,6 +814,7 @@ async fn handle_peer_message(
         }
         Some(message::Union::Misc(m)) => match m.union {
             Some(misc::Union::CloseReason(reason)) => {
+                tracing::info!(reason = %reason, "peer sent CloseReason");
                 let _ = send_json(
                     socket,
                     json!({ "type": "status", "state": "closed", "message": reason }),

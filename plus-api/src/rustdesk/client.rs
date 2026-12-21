@@ -1,12 +1,13 @@
 //! RustDesk relay session client (hbbs rendezvous + hbbr relay + NaCl E2E + login).
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use bytes::BytesMut;
 use prost::Message as _;
 use std::time::Duration;
 use tokio::{net::TcpStream, time::timeout};
 use uuid::Uuid;
 
 use super::{
-    codec::{read_frame, write_frame, DEFAULT_MAX_FRAME_SIZE},
+    codec::{read_frame_buffered, write_frame, DEFAULT_MAX_FRAME_SIZE},
     crypto::{
         hash_password, parse_server_pubkey, seal_symmetric_key, verify_nacl_signed, StreamCipher,
         KX_VERSION_LATEST,
@@ -24,6 +25,7 @@ const CLIENT_VERSION: &str = "1.3.9";
 
 pub struct FramedStream {
     stream: TcpStream,
+    read_buf: BytesMut,
     cipher: Option<StreamCipher>,
 }
 
@@ -36,6 +38,7 @@ impl FramedStream {
         let _ = stream.set_nodelay(true);
         Ok(Self {
             stream,
+            read_buf: BytesMut::with_capacity(64 * 1024),
             cipher: None,
         })
     }
@@ -58,7 +61,10 @@ impl FramedStream {
     }
 
     pub async fn recv_raw(&mut self) -> Result<Option<Vec<u8>>> {
-        let Some(frame) = read_frame(&mut self.stream, DEFAULT_MAX_FRAME_SIZE).await? else {
+        let Some(frame) =
+            read_frame_buffered(&mut self.stream, &mut self.read_buf, DEFAULT_MAX_FRAME_SIZE)
+                .await?
+        else {
             return Ok(None);
         };
         match self.cipher.as_mut() {
