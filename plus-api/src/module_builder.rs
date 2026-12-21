@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::{config::ServerConfig, installer::INSTALLER_BUILD, pe_icon};
 
-pub const MODULE_BUILD: &str = "3";
+pub const MODULE_BUILD: &str = "4";
+pub const QUICKSUPPORT_BUILD: &str = "1";
 
 pub struct ModuleBuildSpec<'a> {
     pub server: &'a ServerConfig,
@@ -89,6 +90,84 @@ pub fn remove_cached_module(module_id: Uuid) {
     let _ = fs::remove_file(dir.join(format!("module-{module_id}.json")));
 }
 
+/// Builds (or serves from cache) the SINGLE immutable TeamViewer-style
+/// QuickSupport executable shared by every QuickSupport module on this server.
+/// If `/generated/quicksupport-signed.exe` is present, it is served verbatim so
+/// a single Authenticode-signed binary can cover every tenant.
+pub fn build_quicksupport_base(server: &ServerConfig) -> anyhow::Result<PathBuf> {
+    if server.api_url.trim().is_empty() {
+        anyhow::bail!("configure a URL da API antes de gerar o QuickSupport");
+    }
+
+    let dir = generated_dir();
+    let signed_override = dir.join("quicksupport-signed.exe");
+    if signed_override.exists() {
+        return Ok(signed_override);
+    }
+
+    let output_path = dir.join("quicksupport-base.exe");
+    let metadata_path = dir.join("quicksupport-base.json");
+    let api_base = server.api_url.trim().trim_end_matches('/');
+
+    let expected_metadata = serde_json::to_vec(&serde_json::json!({
+        "_qs_build": QUICKSUPPORT_BUILD,
+        "api_url": api_base,
+    }))?;
+
+    if output_path.exists()
+        && fs::read(&metadata_path)
+            .map(|existing| existing == expected_metadata)
+            .unwrap_or(false)
+    {
+        return Ok(output_path);
+    }
+
+    let source_root = PathBuf::from(
+        std::env::var("INSTALLER_SOURCE_DIR").unwrap_or_else(|_| "/app/build-src".to_string()),
+    );
+    let work_root = std::env::temp_dir().join(format!("rustdesk-plus-qs-{}", Uuid::new_v4()));
+    let qs_dir = work_root.join("quicksupport");
+    fs::create_dir_all(&qs_dir)?;
+    copy_go_sources(&source_root.join("quicksupport"), &qs_dir)?;
+
+    let syso = pe_icon::build_app_syso_amd64(&pe_icon::AppResourceSpec {
+        icon_png: None,
+        company_name: "RustDesk Plus",
+        product_name: "Suporte Remoto",
+        file_description: "Modulo de Suporte Rapido (Powered by RustDesk)",
+        original_filename: "quicksupport.exe",
+        file_version: (0, 3, 0, 0),
+        require_admin: false,
+    })?;
+    fs::write(qs_dir.join("rsrc_windows_amd64.syso"), syso)?;
+
+    let ldflags = format!("-H=windowsgui -X main.defaultAPIURL={api_base}");
+    let temporary_output = work_root.join("quicksupport.exe");
+    let build_res = run(
+        Command::new("go")
+            .current_dir(&qs_dir)
+            .env("CGO_ENABLED", "0")
+            .env("GOOS", "windows")
+            .env("GOARCH", "amd64")
+            .args(["build", "-trimpath", "-ldflags", &ldflags, "-o"])
+            .arg(&temporary_output)
+            .arg("."),
+        "build do QuickSupport base",
+    );
+
+    if let Err(err) = build_res {
+        let _ = fs::remove_dir_all(&work_root);
+        return Err(err);
+    }
+
+    fs::create_dir_all(&dir)?;
+    fs::rename(&temporary_output, &output_path)
+        .or_else(|_| fs::copy(&temporary_output, &output_path).map(|_| ()))?;
+    fs::write(metadata_path, expected_metadata)?;
+    let _ = fs::remove_dir_all(&work_root);
+    Ok(output_path)
+}
+
 pub fn build_module(spec: &ModuleBuildSpec<'_>) -> anyhow::Result<PathBuf> {
     if spec.server.server_ip.trim().is_empty()
         || spec.server.server_key.trim().is_empty()
@@ -157,11 +236,32 @@ pub fn build_module(spec: &ModuleBuildSpec<'_>) -> anyhow::Result<PathBuf> {
         spec.logo_png.unwrap_or(&[]),
     )?;
 
-    // Generate Windows x64 PE icon `.syso` resource when custom icon is provided
-    if let Some(icon_bytes) = spec.icon_png.filter(|b| !b.is_empty()) {
-        let syso = pe_icon::build_icon_syso_amd64(icon_bytes)?;
-        fs::write(installer_dir.join("rsrc_windows_amd64.syso"), syso)?;
-    }
+    // Generate Windows x64 PE resources (RT_VERSION + RT_MANIFEST + optional icon)
+    let company = if spec.company_name.trim().is_empty() {
+        "RustDesk Plus"
+    } else {
+        spec.company_name.trim()
+    };
+    let product = if spec.title.trim().is_empty() {
+        "RustDesk Plus"
+    } else {
+        spec.title.trim()
+    };
+    let desc = if is_host {
+        "Instalador de Acesso Remoto (Powered by RustDesk)"
+    } else {
+        "Modulo de Suporte Rapido (Powered by RustDesk)"
+    };
+    let syso = pe_icon::build_app_syso_amd64(&pe_icon::AppResourceSpec {
+        icon_png: spec.icon_png.filter(|b| !b.is_empty()),
+        company_name: company,
+        product_name: product,
+        file_description: desc,
+        original_filename: if is_host { "host.exe" } else { "quicksupport.exe" },
+        file_version: (0, 3, 0, 0),
+        require_admin: is_host,
+    })?;
+    fs::write(installer_dir.join("rsrc_windows_amd64.syso"), syso)?;
 
     // Build agent only for host modules with agent enabled
     let agent_exe = installer_dir.join("rustdesk-agent.exe");
@@ -193,7 +293,7 @@ pub fn build_module(spec: &ModuleBuildSpec<'_>) -> anyhow::Result<PathBuf> {
     }
 
     let ldflags = format!(
-        "-s -w -H=windowsgui \
+        "-H=windowsgui \
         -X main.serverIP={} \
         -X main.serverKey={} \
         -X main.apiURL={} \

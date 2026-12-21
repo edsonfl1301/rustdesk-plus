@@ -27,6 +27,8 @@ pub struct AppState {
     pub installer_build: Arc<Mutex<()>>,
     /// Single-use ephemeral tickets for `/ws/remote/ws?ticket=...`
     pub remote_tickets: Arc<Mutex<HashMap<String, RemoteTicket>>>,
+    /// Ephemeral Easy-Access session passwords reported by QuickSupport (`"{tenant_id}:{rustdesk_id}"` → `(password, expires_at)`).
+    pub qs_passwords: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl AppState {
@@ -36,6 +38,7 @@ impl AppState {
             agents: Arc::new(Mutex::new(HashMap::new())),
             installer_build: Arc::new(Mutex::new(())),
             remote_tickets: Arc::new(Mutex::new(HashMap::new())),
+            qs_passwords: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

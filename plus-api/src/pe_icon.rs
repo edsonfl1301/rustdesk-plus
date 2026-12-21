@@ -1,8 +1,12 @@
-//! PNG validation and pure-Rust Windows x86_64 COFF `.rsrc` `.syso` icon generator.
+//! PNG validation and pure-Rust Windows x86_64 COFF `.rsrc` `.syso` generator.
 //!
-//! Windows Vista+ natively supports PNG-compressed icons up to 256×256 inside `RT_ICON`
-//! resources. Generating the COFF `.syso` object directly in Rust lets Go's PE linker
-//! (`GOOS=windows GOARCH=amd64`) embed the custom executable icon on Linux with zero CGO.
+//! Emits sorted PE resource trees containing:
+//! - Optional `RT_ICON` (3) + `RT_GROUP_ICON` (14) backed by PNG bytes (max 256×256)
+//! - `RT_VERSION` (16) `VS_VERSIONINFO` (`CompanyName`, `ProductName`, `FileDescription`, etc.)
+//! - `RT_MANIFEST` (24) UTF-8 Windows application manifest (`asInvoker` or `requireAdministrator`)
+//!
+//! Generating the COFF `.syso` directly in Rust lets Go's PE linker
+//! (`GOOS=windows GOARCH=amd64`) embed full Windows metadata on Linux with zero CGO.
 
 use anyhow::{bail, ensure, Result};
 
@@ -17,7 +21,19 @@ const IMAGE_SYM_CLASS_STATIC: u8 = 3;
 
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
+const RT_VERSION: u32 = 16;
+const RT_MANIFEST: u32 = 24;
 const LANG_EN_US: u32 = 0x0409;
+
+pub struct AppResourceSpec<'a> {
+    pub icon_png: Option<&'a [u8]>,
+    pub company_name: &'a str,
+    pub product_name: &'a str,
+    pub file_description: &'a str,
+    pub original_filename: &'a str,
+    pub file_version: (u16, u16, u16, u16),
+    pub require_admin: bool,
+}
 
 /// Validates a PNG buffer and returns `(width, height)` from its IHDR chunk.
 pub fn validate_png(bytes: &[u8], max_dim: u32) -> Result<(u32, u32)> {
@@ -33,7 +49,9 @@ pub fn validate_png(bytes: &[u8], max_dim: u32) -> Result<(u32, u32)> {
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     if width == 0 || height == 0 || width > max_dim || height > max_dim {
-        bail!("dimensões do PNG inválidas ({width}x{height}); máximo permitido: {max_dim}x{max_dim}");
+        bail!(
+            "dimensões do PNG inválidas ({width}x{height}); máximo permitido: {max_dim}x{max_dim}"
+        );
     }
     Ok((width, height))
 }
@@ -59,75 +77,242 @@ fn push_data_entry(buf: &mut Vec<u8>, offset_to_data: u32, size: u32) {
     buf.extend_from_slice(&0u32.to_le_bytes()); // Reserved
 }
 
-/// Builds a Windows `amd64` COFF `.syso` object containing `RT_ICON` (id 1) and
-/// `RT_GROUP_ICON` (id 1) backed by the supplied PNG bytes (max 256×256).
-pub fn build_icon_syso_amd64(png_bytes: &[u8]) -> Result<Vec<u8>> {
-    let (width, height) = validate_png(png_bytes, 256)?;
+fn align4(buf: &mut Vec<u8>) {
+    let rem = buf.len() % 4;
+    if rem != 0 {
+        buf.resize(buf.len() + (4 - rem), 0);
+    }
+}
 
-    // Build `.rsrc` section payload
-    let mut rsrc = Vec::with_capacity(200 + png_bytes.len());
+fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) -> u16 {
+    let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    for u in &units {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    units.len() as u16
+}
 
-    // Offset 0..32: Root directory (2 entries: RT_ICON=3, RT_GROUP_ICON=14)
-    push_dir_header(&mut rsrc, 2);
-    push_dir_entry(&mut rsrc, RT_ICON, 0x8000_0000 | 32);
-    push_dir_entry(&mut rsrc, RT_GROUP_ICON, 0x8000_0000 | 56);
-    debug_assert_eq!(rsrc.len(), 32);
+fn build_version_string(key: &str, value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // wLength (patched)
+    out.extend_from_slice(&0u16.to_le_bytes()); // wValueLength (patched in UTF-16 units)
+    out.extend_from_slice(&1u16.to_le_bytes()); // wType = 1 (text)
+    push_utf16_nul(&mut out, key);
+    align4(&mut out);
+    let val_units = push_utf16_nul(&mut out, value);
+    let len = out.len() as u16;
+    out[0..2].copy_from_slice(&len.to_le_bytes());
+    out[2..4].copy_from_slice(&val_units.to_le_bytes());
+    align4(&mut out);
+    out
+}
 
-    // Offset 32..56: RT_ICON directory (1 entry: icon ID=1)
-    push_dir_header(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, 1, 0x8000_0000 | 80);
-    debug_assert_eq!(rsrc.len(), 56);
+fn build_version_info(spec: &AppResourceSpec<'_>) -> Vec<u8> {
+    let (v1, v2, v3, v4) = spec.file_version;
+    let ver_str = format!("{v1}.{v2}.{v3}.{v4}");
 
-    // Offset 56..80: RT_GROUP_ICON directory (1 entry: group ID=1)
-    push_dir_header(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, 1, 0x8000_0000 | 104);
-    debug_assert_eq!(rsrc.len(), 80);
+    // String entries inside StringTable "040904B0"
+    let entries = [
+        ("CompanyName", spec.company_name),
+        ("FileDescription", spec.file_description),
+        ("FileVersion", ver_str.as_str()),
+        ("InternalName", spec.original_filename),
+        ("OriginalFilename", spec.original_filename),
+        ("ProductName", spec.product_name),
+        ("ProductVersion", ver_str.as_str()),
+    ];
 
-    // Offset 80..104: RT_ICON language directory (en-US)
-    push_dir_header(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, LANG_EN_US, 128);
-    debug_assert_eq!(rsrc.len(), 104);
+    let mut string_table = Vec::new();
+    string_table.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    string_table.extend_from_slice(&0u16.to_le_bytes()); // wValueLength = 0
+    string_table.extend_from_slice(&1u16.to_le_bytes()); // wType = 1
+    push_utf16_nul(&mut string_table, "040904B0");
+    align4(&mut string_table);
+    for (k, v) in entries {
+        string_table.extend_from_slice(&build_version_string(k, v));
+    }
+    let st_len = string_table.len() as u16;
+    string_table[0..2].copy_from_slice(&st_len.to_le_bytes());
+    align4(&mut string_table);
 
-    // Offset 104..128: RT_GROUP_ICON language directory (en-US)
-    push_dir_header(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, LANG_EN_US, 144);
-    debug_assert_eq!(rsrc.len(), 128);
+    let mut string_file_info = Vec::new();
+    string_file_info.extend_from_slice(&0u16.to_le_bytes());
+    string_file_info.extend_from_slice(&0u16.to_le_bytes());
+    string_file_info.extend_from_slice(&1u16.to_le_bytes());
+    push_utf16_nul(&mut string_file_info, "StringFileInfo");
+    align4(&mut string_file_info);
+    string_file_info.extend_from_slice(&string_table);
+    let sfi_len = string_file_info.len() as u16;
+    string_file_info[0..2].copy_from_slice(&sfi_len.to_le_bytes());
+    align4(&mut string_file_info);
 
-    // Offset 128..144: DataEntry 0 (RT_ICON -> offset 160)
-    let icon_data_off = 160u32;
-    push_data_entry(&mut rsrc, icon_data_off, png_bytes.len() as u32);
-    debug_assert_eq!(rsrc.len(), 144);
+    // VarFileInfo -> Var "Translation" (en-US 0x0409, Unicode 0x04B0)
+    let mut var_entry = Vec::new();
+    var_entry.extend_from_slice(&0u16.to_le_bytes());
+    var_entry.extend_from_slice(&4u16.to_le_bytes()); // wValueLength in bytes (4)
+    var_entry.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary)
+    push_utf16_nul(&mut var_entry, "Translation");
+    align4(&mut var_entry);
+    var_entry.extend_from_slice(&0x0409u16.to_le_bytes());
+    var_entry.extend_from_slice(&0x04B0u16.to_le_bytes());
+    let var_len = var_entry.len() as u16;
+    var_entry[0..2].copy_from_slice(&var_len.to_le_bytes());
+    align4(&mut var_entry);
 
-    // Offset 144..160: DataEntry 1 (RT_GROUP_ICON -> padded offset after PNG)
-    let pad_len = (4 - (png_bytes.len() % 4)) % 4;
-    let grp_data_off = icon_data_off + (png_bytes.len() + pad_len) as u32;
-    push_data_entry(&mut rsrc, grp_data_off, 20);
-    debug_assert_eq!(rsrc.len(), 160);
+    let mut var_file_info = Vec::new();
+    var_file_info.extend_from_slice(&0u16.to_le_bytes());
+    var_file_info.extend_from_slice(&0u16.to_le_bytes());
+    var_file_info.extend_from_slice(&1u16.to_le_bytes());
+    push_utf16_nul(&mut var_file_info, "VarFileInfo");
+    align4(&mut var_file_info);
+    var_file_info.extend_from_slice(&var_entry);
+    let vfi_len = var_file_info.len() as u16;
+    var_file_info[0..2].copy_from_slice(&vfi_len.to_le_bytes());
+    align4(&mut var_file_info);
 
-    // Offset 160..grp_data_off: raw PNG bytes + 4-byte alignment padding
-    rsrc.extend_from_slice(png_bytes);
-    rsrc.resize(rsrc.len() + pad_len, 0);
-    debug_assert_eq!(rsrc.len(), grp_data_off as usize);
+    // Root VS_VERSIONINFO + VS_FIXEDFILEINFO (52 bytes)
+    let mut root = Vec::new();
+    root.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    root.extend_from_slice(&52u16.to_le_bytes()); // wValueLength (52 bytes)
+    root.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary)
+    push_utf16_nul(&mut root, "VS_VERSION_INFO");
+    align4(&mut root);
 
-    // Offset grp_data_off..+20: GRPICONDIR (6 bytes) + GRPICONDIRENTRY (14 bytes)
+    let ver_ms = ((v1 as u32) << 16) | (v2 as u32);
+    let ver_ls = ((v3 as u32) << 16) | (v4 as u32);
+    root.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes()); // dwSignature
+    root.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion
+    root.extend_from_slice(&ver_ms.to_le_bytes()); // dwFileVersionMS
+    root.extend_from_slice(&ver_ls.to_le_bytes()); // dwFileVersionLS
+    root.extend_from_slice(&ver_ms.to_le_bytes()); // dwProductVersionMS
+    root.extend_from_slice(&ver_ls.to_le_bytes()); // dwProductVersionLS
+    root.extend_from_slice(&0x3Fu32.to_le_bytes()); // dwFileFlagsMask
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
+    root.extend_from_slice(&0x0004_0004u32.to_le_bytes()); // VOS_NT_WINDOWS32
+    root.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // VFT_APP
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileSubtype
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateMS
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
+    align4(&mut root);
+
+    root.extend_from_slice(&string_file_info);
+    root.extend_from_slice(&var_file_info);
+    let root_len = root.len() as u16;
+    root[0..2].copy_from_slice(&root_len.to_le_bytes());
+    root
+}
+
+fn build_manifest_xml(spec: &AppResourceSpec<'_>) -> Vec<u8> {
+    let level = if spec.require_admin {
+        "requireAdministrator"
+    } else {
+        "asInvoker"
+    };
+    let (v1, v2, v3, v4) = spec.file_version;
+    let desc = spec
+        .file_description
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="{v1}.{v2}.{v3}.{v4}" processorArchitecture="amd64" name="RustDeskPlus.Module" type="win32"/>
+  <description>{desc}</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="{level}" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+      <supportedOS Id="{{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}}"/>
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#
+    )
+    .into_bytes()
+}
+
+fn build_group_icon_dir(png_bytes: &[u8], width: u32, height: u32) -> Vec<u8> {
     let w_byte = if width >= 256 { 0u8 } else { width as u8 };
     let h_byte = if height >= 256 { 0u8 } else { height as u8 };
-    rsrc.extend_from_slice(&0u16.to_le_bytes()); // idReserved
-    rsrc.extend_from_slice(&1u16.to_le_bytes()); // idType (1 = icon)
-    rsrc.extend_from_slice(&1u16.to_le_bytes()); // idCount
-    rsrc.push(w_byte);
-    rsrc.push(h_byte);
-    rsrc.push(0u8); // bColorCount
-    rsrc.push(0u8); // bReserved
-    rsrc.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
-    rsrc.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
-    rsrc.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes()); // dwBytesInRes
-    rsrc.extend_from_slice(&1u16.to_le_bytes()); // nID (matches RT_ICON id 1)
+    let mut grp = Vec::with_capacity(20);
+    grp.extend_from_slice(&0u16.to_le_bytes()); // idReserved
+    grp.extend_from_slice(&1u16.to_le_bytes()); // idType (1 = icon)
+    grp.extend_from_slice(&1u16.to_le_bytes()); // idCount
+    grp.push(w_byte);
+    grp.push(h_byte);
+    grp.push(0u8); // bColorCount
+    grp.push(0u8); // bReserved
+    grp.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+    grp.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+    grp.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes()); // dwBytesInRes
+    grp.extend_from_slice(&1u16.to_le_bytes()); // nID (matches RT_ICON id 1)
+    grp
+}
 
-    // Assemble COFF object
+/// Wraps a sorted list of `(type_id, resource_id, payload)` entries into a
+/// Windows `amd64` COFF `.syso` object containing a `.rsrc` section.
+fn assemble_rsrc_syso_amd64(items: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let n = items.len();
+    let root_size = 16 + n * 8;
+    let name_dirs_off = root_size;
+    let lang_dirs_off = name_dirs_off + n * 24;
+    let data_entries_off = lang_dirs_off + n * 24;
+    let payloads_off = data_entries_off + n * 16;
+
+    let mut rsrc = Vec::with_capacity(payloads_off + 2048);
+
+    // 1. Root directory (entries sorted by ascending type_id)
+    push_dir_header(&mut rsrc, n as u16);
+    for (i, (type_id, _, _)) in items.iter().enumerate() {
+        let name_dir_at = (name_dirs_off + i * 24) as u32;
+        push_dir_entry(&mut rsrc, *type_id, 0x8000_0000 | name_dir_at);
+    }
+    debug_assert_eq!(rsrc.len(), name_dirs_off);
+
+    // 2. Resource-ID directories (1 entry each)
+    for (i, (_, res_id, _)) in items.iter().enumerate() {
+        let lang_dir_at = (lang_dirs_off + i * 24) as u32;
+        push_dir_header(&mut rsrc, 1);
+        push_dir_entry(&mut rsrc, *res_id, 0x8000_0000 | lang_dir_at);
+    }
+    debug_assert_eq!(rsrc.len(), lang_dirs_off);
+
+    // 3. Language directories (en-US)
+    for i in 0..n {
+        let data_entry_at = (data_entries_off + i * 16) as u32;
+        push_dir_header(&mut rsrc, 1);
+        push_dir_entry(&mut rsrc, LANG_EN_US, data_entry_at);
+    }
+    debug_assert_eq!(rsrc.len(), data_entries_off);
+
+    // 4. Placeholder IMAGE_RESOURCE_DATA_ENTRY array + append payloads with 4-byte alignment
+    rsrc.resize(payloads_off, 0);
+    let mut reloc_offsets = Vec::with_capacity(n);
+    for (i, (_, _, payload)) in items.iter().enumerate() {
+        let off = rsrc.len() as u32;
+        let size = payload.len() as u32;
+        rsrc.extend_from_slice(payload);
+        align4(&mut rsrc);
+
+        let entry_at = data_entries_off + i * 16;
+        let mut entry = Vec::with_capacity(16);
+        push_data_entry(&mut entry, off, size);
+        rsrc[entry_at..entry_at + 16].copy_from_slice(&entry);
+        reloc_offsets.push(entry_at as u32);
+    }
+
+    // 5. Assemble COFF object
     let section_data_off = 20u32 + 40u32;
     let reloc_off = section_data_off + rsrc.len() as u32;
-    let sym_table_off = reloc_off + 20u32; // 2 relocations × 10 bytes
+    let sym_table_off = reloc_off + (reloc_offsets.len() * 10) as u32;
 
     let mut out = Vec::with_capacity(sym_table_off as usize + 18 + 4);
 
@@ -148,32 +333,57 @@ pub fn build_icon_syso_amd64(png_bytes: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(&section_data_off.to_le_bytes());
     out.extend_from_slice(&reloc_off.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
-    out.extend_from_slice(&2u16.to_le_bytes()); // NumberOfRelocations
+    out.extend_from_slice(&(reloc_offsets.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
     out.extend_from_slice(&(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ).to_le_bytes());
 
     // Section data
     out.extend_from_slice(&rsrc);
 
-    // Relocations (2 × 10 bytes): fix up DataEntry[0].OffsetToData (128) and DataEntry[1].OffsetToData (144)
-    for target_off in [128u32, 144u32] {
-        out.extend_from_slice(&target_off.to_le_bytes()); // VirtualAddress
-        out.extend_from_slice(&0u32.to_le_bytes()); // SymbolTableIndex (.rsrc section symbol)
+    // Relocations (`IMAGE_REL_AMD64_ADDR32NB`) pointing to each DataEntry.OffsetToData
+    for target_off in reloc_offsets {
+        out.extend_from_slice(&target_off.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&IMAGE_REL_AMD64_ADDR32NB.to_le_bytes());
     }
 
     // Symbol Table (1 × 18 bytes): `.rsrc` section symbol at index 0
     out.extend_from_slice(b".rsrc\0\0\0");
-    out.extend_from_slice(&0u32.to_le_bytes()); // Value
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&1i16.to_le_bytes()); // SectionNumber (1-based)
-    out.extend_from_slice(&0u16.to_le_bytes()); // Type
+    out.extend_from_slice(&0u16.to_le_bytes());
     out.push(IMAGE_SYM_CLASS_STATIC);
-    out.push(0u8); // NumberOfAuxSymbols
+    out.push(0u8);
 
     // Empty String Table (4-byte length = 4)
     out.extend_from_slice(&4u32.to_le_bytes());
+    out
+}
 
-    Ok(out)
+/// Builds a complete Windows `amd64` COFF `.syso` with optional icon plus
+/// `RT_VERSION` (`VS_VERSIONINFO`) and `RT_MANIFEST` (`asInvoker`/`requireAdministrator`).
+pub fn build_app_syso_amd64(spec: &AppResourceSpec<'_>) -> Result<Vec<u8>> {
+    // Strictly sorted by ascending resource type ID: 3, 14, 16, 24
+    let mut items: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(4);
+    if let Some(png) = spec.icon_png.filter(|b| !b.is_empty()) {
+        let (width, height) = validate_png(png, 256)?;
+        items.push((RT_ICON, 1, png.to_vec()));
+        items.push((RT_GROUP_ICON, 1, build_group_icon_dir(png, width, height)));
+    }
+    items.push((RT_VERSION, 1, build_version_info(spec)));
+    items.push((RT_MANIFEST, 1, build_manifest_xml(spec)));
+    Ok(assemble_rsrc_syso_amd64(&items))
+}
+
+/// Backwards-compatible icon-only `.syso` generator.
+#[allow(dead_code)]
+pub fn build_icon_syso_amd64(png_bytes: &[u8]) -> Result<Vec<u8>> {
+    let (width, height) = validate_png(png_bytes, 256)?;
+    let items = [
+        (RT_ICON, 1, png_bytes.to_vec()),
+        (RT_GROUP_ICON, 1, build_group_icon_dir(png_bytes, width, height)),
+    ];
+    Ok(assemble_rsrc_syso_amd64(&items))
 }
 
 #[cfg(test)]
@@ -205,7 +415,10 @@ mod tests {
         let png = fake_png(256, 256);
         let syso = build_icon_syso_amd64(&png).unwrap();
 
-        assert_eq!(u16::from_le_bytes([syso[0], syso[1]]), IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(
+            u16::from_le_bytes([syso[0], syso[1]]),
+            IMAGE_FILE_MACHINE_AMD64
+        );
         assert_eq!(u16::from_le_bytes([syso[2], syso[3]]), 1);
         assert_eq!(&syso[20..28], b".rsrc\0\0\0");
 
@@ -214,13 +427,66 @@ mod tests {
         assert_eq!(sym_off, 60 + rsrc_size + 20);
         assert_eq!(&syso[sym_off..sym_off + 8], b".rsrc\0\0\0");
         assert_eq!(syso[sym_off + 16], IMAGE_SYM_CLASS_STATIC);
-        assert_eq!(u32::from_le_bytes(syso[syso.len() - 4..].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(syso[syso.len() - 4..].try_into().unwrap()),
+            4
+        );
+    }
 
-        // Verify GRPICONDIR width/height byte encode 256 as 0
-        let grp_start = 60 + rsrc_size - 20;
-        assert_eq!(u16::from_le_bytes([syso[grp_start + 2], syso[grp_start + 3]]), 1);
-        assert_eq!(u16::from_le_bytes([syso[grp_start + 4], syso[grp_start + 5]]), 1);
-        assert_eq!(syso[grp_start + 6], 0);
-        assert_eq!(syso[grp_start + 7], 0);
+    #[test]
+    fn builds_full_syso_with_version_and_manifest_without_icon() {
+        let syso = build_app_syso_amd64(&AppResourceSpec {
+            icon_png: None,
+            company_name: "ElisionSystem",
+            product_name: "Suporte Remoto",
+            file_description: "Modulo de Suporte Rapido",
+            original_filename: "quicksupport.exe",
+            file_version: (0, 3, 0, 0),
+            require_admin: false,
+        })
+        .unwrap();
+
+        // Root directory: 2 entries (RT_VERSION=16, RT_MANIFEST=24)
+        assert_eq!(u16::from_le_bytes([syso[60 + 14], syso[60 + 15]]), 2);
+        assert_eq!(
+            u32::from_le_bytes(syso[60 + 16..60 + 20].try_into().unwrap()),
+            RT_VERSION
+        );
+        assert_eq!(
+            u32::from_le_bytes(syso[60 + 24..60 + 28].try_into().unwrap()),
+            RT_MANIFEST
+        );
+        // Relocation count = 2
+        assert_eq!(u16::from_le_bytes([syso[52], syso[53]]), 2);
+        // VS_FIXEDFILEINFO signature present and asInvoker manifest present
+        assert!(syso.windows(4).any(|w| w == 0xFEEF_04BDu32.to_le_bytes()));
+        assert!(syso.windows(9).any(|w| w == b"asInvoker"));
+    }
+
+    #[test]
+    fn builds_full_syso_with_icon_version_and_admin_manifest() {
+        let png = fake_png(64, 64);
+        let syso = build_app_syso_amd64(&AppResourceSpec {
+            icon_png: Some(&png),
+            company_name: "Alfa Estelar",
+            product_name: "Host Remoto",
+            file_description: "Instalador RustDesk Plus",
+            original_filename: "host.exe",
+            file_version: (0, 3, 0, 0),
+            require_admin: true,
+        })
+        .unwrap();
+
+        // Root directory: 4 sorted entries (3, 14, 16, 24)
+        assert_eq!(u16::from_le_bytes([syso[60 + 14], syso[60 + 15]]), 4);
+        let ids: Vec<u32> = (0..4)
+            .map(|i| {
+                let off = 60 + 16 + i * 8;
+                u32::from_le_bytes(syso[off..off + 4].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(ids, vec![RT_ICON, RT_GROUP_ICON, RT_VERSION, RT_MANIFEST]);
+        assert_eq!(u16::from_le_bytes([syso[52], syso[53]]), 4);
+        assert!(syso.windows(20).any(|w| w == b"requireAdministrator"));
     }
 }

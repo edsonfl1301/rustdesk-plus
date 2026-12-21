@@ -507,6 +507,7 @@ async fn public_meta(
     .await?
     .ok_or(AppError::NotFound)?;
 
+    let server = config::load(&state.db).await?;
     Ok(Json(json!({
         "slug": row.slug,
         "module_type": row.module_type,
@@ -521,6 +522,9 @@ async fn public_meta(
         "password_mode": row.password_mode,
         "has_logo": row.has_logo,
         "has_icon": row.has_icon,
+        "server_ip": server.server_ip,
+        "server_key": server.server_key,
+        "tenant_id": row.tenant_id,
         "updated_at": row.updated_at,
     })))
 }
@@ -595,32 +599,50 @@ async fn public_download(
     .ok_or(AppError::NotFound)?;
 
     let server = config::load(&state.db).await?;
-    let password = config::load_tenant_password(&state.db, row.tenant_id).await?;
-    let install_code = config::ensure_tenant_install_code(&state.db, row.tenant_id).await?;
     let fname = sanitize_file_name(&row.file_name, &row.slug);
 
-    let exe_path = tokio::task::spawn_blocking(move || {
-        module_builder::build_module(&ModuleBuildSpec {
-            server: &server,
-            tenant_id: row.tenant_id,
-            install_code: &install_code,
-            rustdesk_password: &password,
-            module_id: row.id,
-            module_type: &row.module_type,
-            slug: &row.slug,
-            title: &row.title,
-            welcome_text: &row.welcome_text,
-            company_name: &row.company_name,
-            support_url: &row.support_url,
-            header_color: &row.header_color,
-            accent_color: &row.accent_color,
-            password_mode: &row.password_mode,
-            logo_png: row.logo_png.as_deref(),
-            icon_png: row.icon_png.as_deref(),
+    // TeamViewer model: every QuickSupport module shares the SINGLE immutable binary.
+    // The slug is carried in the download filename so the binary loads branding via HTTPS.
+    let (exe_path, download_name) = if row.module_type == "quicksupport" {
+        let server_clone = server.clone();
+        let path = tokio::task::spawn_blocking(move || {
+            module_builder::build_quicksupport_base(&server_clone)
         })
-    })
-    .await
-    .map_err(anyhow::Error::new)??;
+        .await
+        .map_err(anyhow::Error::new)??;
+        let dl = if fname.eq_ignore_ascii_case(&row.slug) {
+            format!("{}.exe", row.slug)
+        } else {
+            format!("{}--{}.exe", fname, row.slug)
+        };
+        (path, dl)
+    } else {
+        let password = config::load_tenant_password(&state.db, row.tenant_id).await?;
+        let install_code = config::ensure_tenant_install_code(&state.db, row.tenant_id).await?;
+        let path = tokio::task::spawn_blocking(move || {
+            module_builder::build_module(&ModuleBuildSpec {
+                server: &server,
+                tenant_id: row.tenant_id,
+                install_code: &install_code,
+                rustdesk_password: &password,
+                module_id: row.id,
+                module_type: &row.module_type,
+                slug: &row.slug,
+                title: &row.title,
+                welcome_text: &row.welcome_text,
+                company_name: &row.company_name,
+                support_url: &row.support_url,
+                header_color: &row.header_color,
+                accent_color: &row.accent_color,
+                password_mode: &row.password_mode,
+                logo_png: row.logo_png.as_deref(),
+                icon_png: row.icon_png.as_deref(),
+            })
+        })
+        .await
+        .map_err(anyhow::Error::new)??;
+        (path, format!("{fname}.exe"))
+    };
 
     let bytes = tokio::fs::read(&exe_path)
         .await
@@ -632,7 +654,7 @@ async fn public_download(
         )
         .header(
             CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{fname}.exe\""),
+            format!("attachment; filename=\"{download_name}\""),
         )
         .header(CONTENT_LENGTH, bytes.len().to_string())
         .body(Body::from(bytes))
@@ -677,6 +699,8 @@ struct CheckinPayload {
     hostname: Option<String>,
     username: Option<String>,
     os: Option<String>,
+    #[serde(default)]
+    session_password: Option<String>,
 }
 
 async fn public_checkin(
@@ -688,13 +712,34 @@ async fn public_checkin(
     if rd_id.len() < 5 || rd_id.len() > 15 || !rd_id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(AppError::BadRequest("rustdesk_id inválido".to_string()));
     }
-    let mod_row: Option<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
-        "SELECT tenant_id, branch_id, module_type FROM custom_modules WHERE slug = $1",
+    let mod_row: Option<(Uuid, Option<Uuid>, String, String)> = sqlx::query_as(
+        "SELECT tenant_id, branch_id, module_type, password_mode FROM custom_modules WHERE slug = $1",
     )
     .bind(slug.trim().to_ascii_lowercase())
     .fetch_optional(&state.db)
     .await?;
-    let (tenant_id, branch_id, module_type) = mod_row.ok_or(AppError::NotFound)?;
+    let (tenant_id, branch_id, module_type, password_mode) = mod_row.ok_or(AppError::NotFound)?;
+
+    if module_type == "quicksupport" && password_mode == "tenant" {
+        if let Some(pwd) = body
+            .session_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| (4..=64).contains(&s.len()))
+        {
+            let now = std::time::Instant::now();
+            let key = format!("{tenant_id}:{rd_id}");
+            let mut map = state.qs_passwords.lock().await;
+            map.retain(|_, (_, exp)| *exp > now);
+            map.insert(
+                key,
+                (
+                    pwd.to_string(),
+                    now + std::time::Duration::from_secs(8 * 3600),
+                ),
+            );
+        }
+    }
 
     let placeholder_uuid = format!("mod-{rd_id}");
     let device_id: Option<Uuid> = sqlx::query_scalar(

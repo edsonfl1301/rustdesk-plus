@@ -540,9 +540,19 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
     let hbbs_addr = std::env::var("HBBS_ADDR").unwrap_or_else(|_| "hbbs:21116".to_string());
     let hbbr_addr = std::env::var("HBBR_ADDR").unwrap_or_else(|_| "hbbr:21117".to_string());
     let server_key = load_server_key(&state).await;
-    let tenant_password = config::load_tenant_password(&state.db, ticket.tenant_id)
-        .await
-        .unwrap_or_default();
+    let qs_session_password = {
+        let now = Instant::now();
+        let key = format!("{}:{}", ticket.tenant_id, ticket.target_rustdesk_id);
+        let mut map = state.qs_passwords.lock().await;
+        map.retain(|_, (_, exp)| *exp > now);
+        map.get(&key).map(|(pwd, _)| pwd.clone())
+    };
+    let tenant_password = match qs_session_password {
+        Some(pwd) => pwd,
+        None => config::load_tenant_password(&state.db, ticket.tenant_id)
+            .await
+            .unwrap_or_default(),
+    };
 
     let session_result = run_auth_flow(
         &mut socket,
