@@ -219,6 +219,11 @@ fn build_manifest_xml(spec: &AppResourceSpec<'_>) -> Vec<u8> {
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="{v1}.{v2}.{v3}.{v4}" processorArchitecture="amd64" name="RustDeskPlus.Module" type="win32"/>
   <description>{desc}</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -226,6 +231,12 @@ fn build_manifest_xml(spec: &AppResourceSpec<'_>) -> Vec<u8> {
       </requestedPrivileges>
     </security>
   </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
@@ -458,9 +469,13 @@ mod tests {
         );
         // Relocation count = 2
         assert_eq!(u16::from_le_bytes([syso[52], syso[53]]), 2);
-        // VS_FIXEDFILEINFO signature present and asInvoker manifest present
+        // VS_FIXEDFILEINFO signature present and modern manifest entries present
         assert!(syso.windows(4).any(|w| w == 0xFEEF_04BDu32.to_le_bytes()));
         assert!(syso.windows(9).any(|w| w == b"asInvoker"));
+        assert!(syso
+            .windows(33)
+            .any(|w| w == b"Microsoft.Windows.Common-Controls"));
+        assert!(syso.windows(12).any(|w| w == b"PerMonitorV2"));
     }
 
     #[test]

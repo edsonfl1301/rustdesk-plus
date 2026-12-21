@@ -18,6 +18,7 @@ import (
 	"image"
 	_ "image/png"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
@@ -46,6 +47,7 @@ var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
+	comctl32 = windows.NewLazySystemDLL("comctl32.dll")
 	shell32  = windows.NewLazySystemDLL("shell32.dll")
 
 	_RegisterClassExW          = user32.NewProc("RegisterClassExW")
@@ -68,6 +70,8 @@ var (
 	_EndPaint                  = user32.NewProc("EndPaint")
 	_InvalidateRect            = user32.NewProc("InvalidateRect")
 	_GetSystemMetrics          = user32.NewProc("GetSystemMetrics")
+	_SetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
+	_GetDpiForSystem           = user32.NewProc("GetDpiForSystem")
 	_OpenClipboard             = user32.NewProc("OpenClipboard")
 	_EmptyClipboard            = user32.NewProc("EmptyClipboard")
 	_SetClipboardData          = user32.NewProc("SetClipboardData")
@@ -90,7 +94,9 @@ var (
 	_Ellipse                   = gdi32.NewProc("Ellipse")
 	_CreatePen                 = gdi32.NewProc("CreatePen")
 	_Rectangle                 = gdi32.NewProc("Rectangle")
+	_RoundRect                 = gdi32.NewProc("RoundRect")
 	_StretchDIBits             = gdi32.NewProc("StretchDIBits")
+	_InitCommonControlsEx      = comctl32.NewProc("InitCommonControlsEx")
 	_ShellExecuteW             = shell32.NewProc("ShellExecuteW")
 )
 
@@ -131,15 +137,20 @@ const (
 	jobObjectExtendedLimitInfo = 9
 	jobObjectLimitKillOnClose  = 0x00002000
 
+	iccStandardClasses = 0x00004000
+	clearTypeQuality   = 5
+	outTTPrecis        = 4
+	ffSwiss            = 0x20
+
 	idCopyID   = 201
 	idCopyPwd  = 202
 	idElevate  = 203
 	idStatusLb = 204
 
-	winW = 520
-	winH = 440
-	hdrH = 98
-	padX = 36
+	baseWinW = 540
+	baseWinH = 440
+	baseHdrH = 104
+	basePadX = 36
 
 	clrBodyBg  = 0x00FCFAF8
 	clrCardBg  = 0x00FFFFFF
@@ -172,6 +183,11 @@ type winMsg struct {
 	LParam  uintptr
 	Time    uint32
 	Pt      [2]int32
+}
+
+type initCommonControlsEx struct {
+	DwSize uint32
+	DwICC  uint32
 }
 
 type rect struct{ Left, Top, Right, Bottom int32 }
@@ -260,6 +276,7 @@ var (
 	slugCleanRe  = regexp.MustCompile(`[^a-z0-9-]+`)
 
 	hInst       uintptr
+	dpiScale    = 1.0
 	hBrushBg    uintptr
 	hBrushHdr   uintptr
 	hBrushCard  uintptr
@@ -267,6 +284,7 @@ var (
 	hwndStatus  uintptr
 	hwndCopyID  uintptr
 	hwndCopyPwd uintptr
+	ctrlFonts   []uintptr
 
 	stateMu     sync.Mutex
 	brand       moduleMeta
@@ -290,9 +308,41 @@ var (
 	isPortable bool
 )
 
+func dp(v int) int {
+	return int(math.Round(float64(v) * dpiScale))
+}
+
+func initDPI() {
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+	_ = _SetProcessDpiAwarenessCtx.Find()
+	if _SetProcessDpiAwarenessCtx.Find() == nil {
+		ctxVal := ^uintptr(3)
+		_SetProcessDpiAwarenessCtx.Call(ctxVal)
+	}
+	dpi := 96.0
+	if _GetDpiForSystem.Find() == nil {
+		r, _, _ := _GetDpiForSystem.Call()
+		if r >= 96 && r <= 384 {
+			dpi = float64(r)
+		}
+	}
+	scale := dpi / 96.0
+	if scale < 1.0 {
+		scale = 1.0
+	}
+	if scale > 3.0 {
+		scale = 3.0
+	}
+	dpiScale = scale
+}
+
 func main() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
+	initDPI()
+	icc := initCommonControlsEx{DwSize: uint32(unsafe.Sizeof(initCommonControlsEx{})), DwICC: iccStandardClasses}
+	_InitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
 
 	apiBase := strings.TrimRight(strings.TrimSpace(defaultAPIURL), "/")
 	if apiBase == "" {
@@ -337,8 +387,10 @@ func main() {
 
 	smCX, _, _ := _GetSystemMetrics.Call(0)
 	smCY, _, _ := _GetSystemMetrics.Call(1)
-	x := (int(smCX) - winW) / 2
-	y := (int(smCY) - winH) / 2
+	w := dp(baseWinW)
+	h := dp(baseWinH)
+	x := (int(smCX) - w) / 2
+	y := (int(smCY) - h) / 2
 
 	titlePtr, _ := windows.UTF16PtrFromString("Suporte Rápido")
 	hwndMain, _, _ = _CreateWindowExW.Call(
@@ -347,7 +399,7 @@ func main() {
 		uintptr(unsafe.Pointer(titlePtr)),
 		wsOverlappedWindow&^0x00040000,
 		uintptr(x), uintptr(y),
-		winW, winH,
+		uintptr(w), uintptr(h),
 		0, 0, hInst, 0,
 	)
 
@@ -468,11 +520,13 @@ func wndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				0, uintptr(unsafe.Pointer(btnClass)),
 				uintptr(unsafe.Pointer(pwdText)),
 				wsChild|wsVisible,
-				uintptr(winW-padX-128), 238,
-				106, 30,
+				uintptr(dp(baseWinW-basePadX-136)), uintptr(dp(244)),
+				uintptr(dp(114)), uintptr(dp(30)),
 				hwnd, idCopyPwd, hInst, 0,
 			)
-			_SendMessageW.Call(hwndCopyPwd, 0x0030, createFont(11, true), 1)
+			hf := createFont(12, 600)
+			ctrlFonts = append(ctrlFonts, hf)
+			_SendMessageW.Call(hwndCopyPwd, 0x0030, hf, 1)
 		}
 		_InvalidateRect.Call(hwnd, 0, 1)
 
@@ -517,23 +571,27 @@ func createControls(hwnd uintptr) {
 		0, uintptr(unsafe.Pointer(staticClass)),
 		uintptr(unsafe.Pointer(statPtr)),
 		wsChild|wsVisible,
-		padX, 304,
-		uintptr(winW-padX*2), 24,
+		uintptr(dp(basePadX)), uintptr(dp(312)),
+		uintptr(dp(baseWinW-basePadX*2)), uintptr(dp(26)),
 		hwnd, idStatusLb, hInst, 0,
 	)
-	_SendMessageW.Call(hwndStatus, 0x0030, createFont(12, false), 1)
+	hfStat := createFont(13, 400)
+	ctrlFonts = append(ctrlFonts, hfStat)
+	_SendMessageW.Call(hwndStatus, 0x0030, hfStat, 1)
 
 	copyPtr, _ := windows.UTF16PtrFromString("Copiar ID")
 	hwndCopyID, _, _ = _CreateWindowExW.Call(
 		0, uintptr(unsafe.Pointer(btnClass)),
 		uintptr(unsafe.Pointer(copyPtr)),
 		wsChild|wsVisible,
-		uintptr(winW-padX-128), 192,
-		106, 34,
+		uintptr(dp(baseWinW-basePadX-136)), uintptr(dp(198)),
+		uintptr(dp(114)), uintptr(dp(38)),
 		hwnd, idCopyID, hInst, 0,
 	)
 	_EnableWindow.Call(hwndCopyID, 0)
-	_SendMessageW.Call(hwndCopyID, 0x0030, createFont(12, true), 1)
+	hfCopy := createFont(13, 600)
+	ctrlFonts = append(ctrlFonts, hfCopy)
+	_SendMessageW.Call(hwndCopyID, 0x0030, hfCopy, 1)
 
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		elevPtr, _ := windows.UTF16PtrFromString("Modo Administrador")
@@ -541,11 +599,13 @@ func createControls(hwnd uintptr) {
 			0, uintptr(unsafe.Pointer(btnClass)),
 			uintptr(unsafe.Pointer(elevPtr)),
 			wsChild|wsVisible,
-			padX, 336,
-			175, 32,
+			uintptr(dp(basePadX)), uintptr(dp(344)),
+			uintptr(dp(186)), uintptr(dp(34)),
 			hwnd, idElevate, hInst, 0,
 		)
-		_SendMessageW.Call(elevBtn, 0x0030, createFont(11, false), 1)
+		hfElev := createFont(12, 400)
+		ctrlFonts = append(ctrlFonts, hfElev)
+		_SendMessageW.Call(elevBtn, 0x0030, hfElev, 1)
 	}
 }
 
@@ -558,23 +618,28 @@ func paintAll(hdc uintptr) {
 	rawLogo := logoBytes
 	stateMu.Unlock()
 
+	winW := dp(baseWinW)
+	winH := dp(baseWinH)
+	hdrH := dp(baseHdrH)
+	padX := dp(basePadX)
+
 	_, fgBGR, subBGR, hr, hg, hb := headerColors(b.HeaderColor)
-	hdrRect := rect{0, 0, winW, hdrH}
+	hdrRect := rect{0, 0, int32(winW), int32(hdrH)}
 	_FillRect.Call(hdc, uintptr(unsafe.Pointer(&hdrRect)), hBrushHdr)
 
 	textX := padX
-	if drawnW := drawLogo(hdc, rawLogo, padX, 21, 56, 56, hr, hg, hb); drawnW > 0 {
-		textX = padX + drawnW + 14
+	if drawnW := drawLogo(hdc, rawLogo, padX, dp(26), dp(52), dp(52), hr, hg, hb); drawnW > 0 {
+		textX = padX + drawnW + dp(14)
 	} else {
 		dotBGR := parseHexBGR(b.AccentColor, 0x00699605)
 		dotBrush, _, _ := _CreateSolidBrush.Call(dotBGR)
 		dotPen, _, _ := _CreatePen.Call(psSolid, 0, dotBGR)
 		_SelectObject.Call(hdc, dotBrush)
 		_SelectObject.Call(hdc, dotPen)
-		_Ellipse.Call(hdc, padX, 30, padX+12, 42)
+		_Ellipse.Call(hdc, uintptr(padX), uintptr(dp(34)), uintptr(padX+dp(12)), uintptr(dp(46)))
 		_DeleteObject.Call(dotBrush)
 		_DeleteObject.Call(dotPen)
-		textX = padX + 20
+		textX = padX + dp(22)
 	}
 
 	title := b.Title
@@ -592,78 +657,78 @@ func paintAll(hdc uintptr) {
 
 	_SetBkMode.Call(hdc, transparent)
 	_SetTextColor.Call(hdc, fgBGR)
-	hf1 := createFont(20, true)
+	hf1 := createFont(21, 700)
 	old1, _, _ := _SelectObject.Call(hdc, hf1)
-	drawTextW(hdc, textX, 24, title)
+	drawTextW(hdc, textX, dp(26), title)
 	_SelectObject.Call(hdc, old1)
 	_DeleteObject.Call(hf1)
 
 	_SetTextColor.Call(hdc, subBGR)
-	hf2 := createFont(12, false)
+	hf2 := createFont(13, 400)
 	old2, _, _ := _SelectObject.Call(hdc, hf2)
-	drawTextW(hdc, textX, 54, company)
+	drawTextW(hdc, textX, dp(57), company)
 	_SelectObject.Call(hdc, old2)
 	_DeleteObject.Call(hf2)
 
-	bodyRect := rect{0, hdrH, winW, winH}
+	bodyRect := rect{0, int32(hdrH), int32(winW), int32(winH)}
 	_FillRect.Call(hdc, uintptr(unsafe.Pointer(&bodyRect)), hBrushBg)
 
 	_SetTextColor.Call(hdc, clrText)
-	hfW := createFont(12, false)
+	hfW := createFont(13, 400)
 	oldW, _, _ := _SelectObject.Call(hdc, hfW)
-	drawTextW(hdc, padX, hdrH+20, welcome)
+	drawTextW(hdc, padX, hdrH+dp(20), welcome)
 	_SelectObject.Call(hdc, oldW)
 	_DeleteObject.Call(hfW)
 
-	cardTop := int32(158)
-	cardBot := int32(286)
+	cardTop := dp(164)
+	cardBot := dp(294)
 	borderPen, _, _ := _CreatePen.Call(psSolid, 1, clrBorder)
 	oldPen, _, _ := _SelectObject.Call(hdc, borderPen)
 	oldBr, _, _ := _SelectObject.Call(hdc, hBrushCard)
-	_Rectangle.Call(hdc, padX, uintptr(cardTop), winW-padX, uintptr(cardBot))
+	_RoundRect.Call(hdc, uintptr(padX), uintptr(cardTop), uintptr(winW-padX), uintptr(cardBot), uintptr(dp(12)), uintptr(dp(12)))
 	_SelectObject.Call(hdc, oldPen)
 	_SelectObject.Call(hdc, oldBr)
 	_DeleteObject.Call(borderPen)
 
 	_SetTextColor.Call(hdc, clrMuted)
-	hfLbl := createFont(11, true)
+	hfLbl := createFont(11, 600)
 	oldLbl, _, _ := _SelectObject.Call(hdc, hfLbl)
-	drawTextW(hdc, padX+18, int(cardTop)+14, "SEU ID DE SUPORTE")
+	drawTextW(hdc, padX+dp(20), cardTop+dp(16), "SEU ID DE SUPORTE")
 	_SelectObject.Call(hdc, oldLbl)
 	_DeleteObject.Call(hfLbl)
 
 	_SetTextColor.Call(hdc, parseHexBGR(b.AccentColor, 0x00699605))
-	hfID := createFont(28, true)
+	hfID := createFont(30, 700)
 	oldID, _, _ := _SelectObject.Call(hdc, hfID)
 	displayID := "Aguardando..."
 	if curID != "" {
 		displayID = formatRustDeskID(curID)
 	}
-	idY := int(cardTop) + 42
+	idY := cardTop + dp(44)
 	if oneTime {
-		idY = int(cardTop) + 32
+		idY = cardTop + dp(34)
 	}
-	drawTextW(hdc, padX+18, idY, displayID)
+	drawTextW(hdc, padX+dp(20), idY, displayID)
 	_SelectObject.Call(hdc, oldID)
 	_DeleteObject.Call(hfID)
 
 	if oneTime {
 		_SetTextColor.Call(hdc, clrMuted)
-		hfPL := createFont(11, true)
+		hfPL := createFont(12, 600)
 		oldPL, _, _ := _SelectObject.Call(hdc, hfPL)
-		drawTextW(hdc, padX+18, int(cardTop)+84, "SENHA DA SESSÃO: "+curPwd)
+		drawTextW(hdc, padX+dp(20), cardTop+dp(88), "SENHA DA SESSÃO: "+curPwd)
 		_SelectObject.Call(hdc, oldPL)
 		_DeleteObject.Call(hfPL)
 	}
 
 	_SetTextColor.Call(hdc, clrSubtext)
-	hfF := createFont(11, false)
+	hfF := createFont(11, 400)
 	oldF, _, _ := _SelectObject.Call(hdc, hfF)
 	footer := "Powered by RustDesk"
 	if strings.TrimSpace(b.SupportURL) != "" {
 		footer += "  ·  " + strings.TrimSpace(b.SupportURL)
 	}
-	drawTextW(hdc, padX, winH-64, footer)
+	drawTextW(hdc, padX, winH-dp(62), footer)
 	_SelectObject.Call(hdc, oldF)
 	_DeleteObject.Call(hfF)
 }
@@ -770,14 +835,12 @@ func runSession(hwnd uintptr, apiBase, slug string) {
 		return
 	}
 
-	runHiddenTimeout(exePath, 3*time.Second, "--option", "verification-method", "use-both-passwords")
-	setPasswordQuick(exePath, sessionPwd)
-
-	// 4. Launch RustDesk engine (attached to Win32 Job Object for zero-PowerShell cleanup)
+	// 4. Launch RustDesk engine using --tray (registers with hbbs cleanly in portable mode),
+	// attached to a Win32 Job Object so closing this window terminates the entire tree.
 	postStatus("Iniciando sessão de suporte...")
 	if isPortable {
 		jobHandle = createKillOnCloseJob()
-		cmd := exec.Command(exePath, "--server")
+		cmd := exec.Command(exePath, "--tray")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		if err := cmd.Start(); err != nil {
 			postErr("Falha ao iniciar RustDesk portátil: " + err.Error())
@@ -793,13 +856,16 @@ func runSession(hwnd uintptr, apiBase, slug string) {
 		}
 	}
 
-	// 5. Wait for RustDesk ID, re-apply session password if needed, and check in
+	time.Sleep(1500 * time.Millisecond)
+
+	// 5. Wait for RustDesk ID, re-apply session password, let hbbs register, and check in
 	for i := 0; i < 60; i++ {
 		if id := getRustDeskID(exePath); id != "" {
 			stateMu.Lock()
 			qsID = id
 			stateMu.Unlock()
 			setPasswordQuick(exePath, sessionPwd)
+			time.Sleep(1500 * time.Millisecond)
 			reportCheckin(apiBase, slug, id, meta.PasswordMode, sessionPwd)
 			postStatus("Pronto para atendimento — aguarde o técnico conectar.")
 			_PostMessageW.Call(hwnd, wmQSReady, 0, 0)
@@ -1027,6 +1093,12 @@ func cleanup() {
 		_ = windows.CloseHandle(jobHandle)
 		jobHandle = 0
 	}
+	for _, hf := range ctrlFonts {
+		if hf != 0 {
+			_DeleteObject.Call(hf)
+		}
+	}
+	ctrlFonts = nil
 	if cfgPath != "" {
 		if hadCfg {
 			_ = os.WriteFile(cfgPath, cfgBackup, 0644)
@@ -1161,16 +1233,18 @@ func drawTextW(hdc uintptr, x, y int, s string) {
 	_TextOutW.Call(hdc, uintptr(x), uintptr(y), uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)))
 }
 
-func createFont(size int, bold bool) uintptr {
-	weight := 400
-	if bold {
-		weight = 600
-	}
+func createFont(sizePx int, weight int) uintptr {
+	negH := -int32(dp(sizePx))
 	face, _ := windows.UTF16PtrFromString("Segoe UI")
 	h, _, _ := _CreateFontW.Call(
-		uintptr(size), 0, 0, 0,
+		uintptr(int(negH)), 0, 0, 0,
 		uintptr(weight),
-		0, 0, 0, 1, 0, 0, 4, 0,
+		0, 0, 0,
+		1, // DEFAULT_CHARSET
+		outTTPrecis,
+		0,
+		clearTypeQuality,
+		ffSwiss,
 		uintptr(unsafe.Pointer(face)),
 	)
 	return h
