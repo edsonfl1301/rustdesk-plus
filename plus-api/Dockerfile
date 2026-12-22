@@ -15,10 +15,17 @@ COPY --from=api-builder /app/target/release/plus-api ./plus-api
 COPY plus-api/migrations ./migrations
 
 COPY agent/go.mod agent/main.go ./build-src/agent/
-COPY installer/go.mod installer/main.go ./build-src/installer/
+COPY installer/ ./build-src/installer/
+COPY quicksupport/ ./build-src/quicksupport/
 
 RUN cd /app/build-src/agent && go mod download \
     && cd /app/build-src/installer && go mod download \
+    && touch rustdesk-agent.exe \
+    && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/warm.exe . \
+    && rm -f /tmp/warm.exe rustdesk-agent.exe \
+    && cd /app/build-src/quicksupport && go mod download \
+    && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/warm-qs.exe . \
+    && rm -f /tmp/warm-qs.exe \
     && mkdir -p /app/generated
 
 ENV INSTALLER_SOURCE_DIR=/app/build-src

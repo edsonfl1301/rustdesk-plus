@@ -682,3 +682,145 @@ export async function createQuickWebSession(rustdeskId: string) {
     body: JSON.stringify({ rustdesk_id: rustdeskId }),
   });
 }
+
+// ── Módulos Personalizados estilo TeamViewer (Host + QuickSupport) ────────────
+
+export type CustomModuleType = "host" | "quicksupport";
+export type CustomModulePasswordMode = "tenant" | "one_time";
+
+export type CustomModule = {
+  id: string;
+  tenant_id: string;
+  branch_id: string | null;
+  module_type: CustomModuleType;
+  name: string;
+  slug: string;
+  file_name: string;
+  title: string;
+  welcome_text: string;
+  company_name: string;
+  support_url: string;
+  header_color: string;
+  accent_color: string;
+  password_mode: CustomModulePasswordMode;
+  has_logo: boolean;
+  has_icon: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type CustomModulePayload = {
+  module_type: CustomModuleType;
+  name: string;
+  slug: string;
+  file_name: string;
+  title: string;
+  welcome_text: string;
+  company_name: string;
+  support_url: string;
+  header_color: string;
+  accent_color: string;
+  password_mode: CustomModulePasswordMode;
+  branch_id: string | null;
+};
+
+export type PublicModuleMeta = {
+  slug: string;
+  module_type: CustomModuleType;
+  name: string;
+  file_name: string;
+  title: string;
+  welcome_text: string;
+  company_name: string;
+  support_url: string;
+  header_color: string;
+  accent_color: string;
+  password_mode: CustomModulePasswordMode;
+  has_logo: boolean;
+  has_icon: boolean;
+  updated_at: string;
+};
+
+export async function listCustomModules() {
+  return request<CustomModule[]>("/admin/modules");
+}
+
+export async function createCustomModule(payload: CustomModulePayload) {
+  return request<CustomModule>("/admin/modules", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateCustomModule(id: string, payload: CustomModulePayload) {
+  return request<CustomModule>(`/admin/modules/${id}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteCustomModule(id: string) {
+  return request<{ ok: boolean }>(`/admin/modules/${id}`, {
+    method: "DELETE",
+  });
+}
+
+async function uploadModuleBinary(id: string, kind: "logo" | "icon", blob: Blob) {
+  const token = getToken();
+  const activeTid = getActiveTenantId();
+  const headers: Record<string, string> = { "Content-Type": "image/png" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (activeTid) headers["X-Tenant-Id"] = activeTid;
+  const res = await fetch(`${API_URL}/admin/modules/${id}/${kind}`, {
+    method: "POST",
+    headers,
+    body: blob,
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(body.error || `upload failed: ${res.status}`);
+  }
+  return res.json() as Promise<{ ok: boolean }>;
+}
+
+export function uploadModuleLogo(id: string, blob: Blob) {
+  return uploadModuleBinary(id, "logo", blob);
+}
+
+export function uploadModuleIcon(id: string, blob: Blob) {
+  return uploadModuleBinary(id, "icon", blob);
+}
+
+export function deleteModuleLogo(id: string) {
+  return request<{ ok: boolean }>(`/admin/modules/${id}/logo`, { method: "DELETE" });
+}
+
+export function deleteModuleIcon(id: string) {
+  return request<{ ok: boolean }>(`/admin/modules/${id}/icon`, { method: "DELETE" });
+}
+
+export async function getPublicModuleMeta(slug: string): Promise<PublicModuleMeta> {
+  const res = await fetch(`${API_URL}/api/modules/${encodeURIComponent(slug)}/meta`);
+  if (!res.ok) {
+    throw new Error(res.status === 404 ? "Módulo não encontrado" : `Erro ${res.status}`);
+  }
+  return res.json() as Promise<PublicModuleMeta>;
+}
+
+export function moduleLogoUrl(slug: string, version?: string) {
+  const v = version ? `?v=${encodeURIComponent(version)}` : "";
+  return `${API_URL}/api/modules/${encodeURIComponent(slug)}/logo.png${v}`;
+}
+
+export function moduleIconUrl(slug: string, version?: string) {
+  const v = version ? `?v=${encodeURIComponent(version)}` : "";
+  return `${API_URL}/api/modules/${encodeURIComponent(slug)}/icon.png${v}`;
+}
+
+export function moduleDownloadUrl(slug: string) {
+  return `${API_URL}/api/modules/${encodeURIComponent(slug)}/download`;
+}
+
+export function moduleInstallScriptUrl(slug: string) {
+  return `${API_URL}/api/modules/${encodeURIComponent(slug)}/install.ps1`;
+}

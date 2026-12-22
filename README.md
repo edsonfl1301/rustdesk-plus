@@ -31,6 +31,7 @@ O RustDesk Plus é uma solução self-hosted multi-tenant que combina:
 - **API de gerenciamento** (`plus-api`) — backend Rust/Axum com isolamento por tenant
 - **Dashboard web** — interface Next.js 15 com painel separado para super admin e para cada cliente
 - **Acesso Remoto Web** — controle completo pelo navegador (WebCodecs VP9/VP8/H.264, áudio Opus, chat, transferência de arquivos e gravação `.webm`) sem instalar o cliente RustDesk na máquina do operador
+- **Módulos Personalizados (`Host` e `QuickSupport`)** — estilo TeamViewer, com logo, cores e preview ao vivo no painel, página pública `/s/{slug}`, binário único imutável no QuickSupport e reconhecimento *"Powered by RustDesk"*
 - **Agente Windows** — processo leve em Go que mantém conexão WebSocket permanente com o servidor
 - **Instalador `.exe` por cliente** — gerado automaticamente com senha exclusiva por tenant
 
@@ -49,6 +50,7 @@ O RustDesk Plus é uma solução self-hosted multi-tenant que combina:
 | **Auto-filial por IP** | Dispositivos na mesma rede herdam a filial automaticamente (por tenant) |
 | **Dashboard em tempo real** | Stats por cliente: dispositivos, online/offline, filiais, usuários |
 | **Acesso Remoto Web** | Controle remoto direto no navegador via bridge segura (NaCl E2E), com multi-monitor, clipboard, áudio Opus, chat, arquivos e gravação `.webm` |
+| **Módulos Personalizados (`Host` / `QuickSupport`)** | Criação em segundos em `/custom-client` com preview ao vivo Windows e link público `/s/{slug}`. Modo desassistido (`Host`) e suporte rápido sem instalação (`QuickSupport` em binário único imutável com Win32 Job Object, HiDPI/ClearType, Easy Access ou senha única e Click-to-Accept) |
 | **Auditoria de conexões** | Origem, destino, IP, tipo, operador do painel, início, fim e duração real da sessão |
 | **3 modos de visualização** | Grid / Lista / Compacto na página de Dispositivos |
 | **Tags coloridas** | Tags ilimitadas por tenant para organizar e filtrar dispositivos |
@@ -302,32 +304,41 @@ rustdesk-plus/
 │   │   ├── 0002_add_device_fields.sql
 │   │   ├── 0003_device_enhancements.sql
 │   │   ├── 0004_tags_and_exec.sql
-│   │   └── 0005_multi_tenancy.sql   # tenants, tenant_config, tenant_id em tudo
+│   │   ├── 0005_multi_tenancy.sql   # tenants, tenant_config, tenant_id em tudo
+│   │   └── 0011_custom_modules.sql  # módulos Host e QuickSupport por tenant
 │   └── src/
 │       ├── main.rs
 │       ├── auth.rs                  # JWT com tenant_id; super_admin role
 │       ├── config.rs                # Config global + senha por tenant
 │       ├── installer.rs             # Build .exe por tenant com cache
+│       ├── module_builder.rs        # Build/cache de módulos Host e QuickSupport
+│       ├── pe_icon.rs               # Recursos PE (.syso): ícone, versão e manifesto HiDPI
 │       ├── models.rs
 │       ├── state.rs                 # Mapa de agentes com chave {tenant_id}:{uuid}
 │       └── routes/
 │           ├── admin.rs             # CRUD scoped por tenant; /super/tenants para super admin
 │           ├── client.rs            # /api/heartbeat e /api/sysinfo com tenant_id
+│           ├── modules.rs           # CRUD /admin/modules e rotas públicas /api/modules/:slug/*
+│           ├── remote.rs            # WebSocket /ws/remote/ws (keepalive TestDelay + Click-to-Accept)
 │           ├── agent.rs             # WebSocket /ws/agent com tenant_id
 │           └── setup.rs             # Cria primeiro tenant + super admin
 │
 ├── dashboard/                       # Frontend Next.js 15
-│   └── src/app/(protected)/
-│       ├── tenants/                 # Gestão de clientes (super admin)
-│       ├── dashboard/               # Visão global (super admin) ou por tenant
-│       ├── devices/                 # Dispositivos do tenant ativo
-│       ├── terminal/                # Terminal com seletor de cliente (super admin)
-│       ├── branches/                # Filiais & Tags do tenant
-│       ├── users/                   # Usuários do tenant
-│       └── settings/                # Config global (super admin) + senha do tenant
+│   └── src/app/
+│       ├── s/[slug]/                # Página pública de download do módulo
+│       └── (protected)/
+│           ├── tenants/             # Gestão de clientes (super admin)
+│           ├── dashboard/           # Visão global (super admin) ou por tenant
+│           ├── devices/             # Dispositivos do tenant ativo
+│           ├── custom-client/       # Módulos Personalizados (Host / QuickSupport) + preview ao vivo
+│           ├── terminal/            # Terminal com seletor de cliente (super admin)
+│           ├── branches/            # Filiais & Tags do tenant
+│           ├── users/               # Usuários do tenant
+│           └── settings/            # Config global (super admin) + senha do tenant
 │
 ├── agent/                           # Agente Windows (Go) — envia tenant_id no WS
-├── installer/                       # Instalador Windows (Go + Win32)
+├── installer/                       # Instalador / módulo Host Windows (Go + Win32)
+├── quicksupport/                    # Módulo QuickSupport Windows (binário único imutável, Go + Win32)
 └── data/                            # Volumes de runtime (gitignore)
 ```
 
@@ -401,6 +412,32 @@ Todas as rotas `/admin/*` já documentadas na v1.0 continuam funcionando, agora 
 O cliente RustDesk envia os eventos reais para a URL configurada em `api-server`. O backend correlaciona os eventos por dispositivo, conexão e sessão, elimina reenvios pelo `nonce` e calcula a duração entre abertura e fechamento. Conexões iniciadas fora do painel também aparecem; nesse caso, o operador é identificado pelo ID e nome do peer informados pelo próprio RustDesk.
 
 Nos computadores instalados pelo painel, a configuração efetiva deve aparecer como `api-server = 'http://SERVIDOR/t/UUID_DO_CLIENTE'`. A chave pública permanece separada na opção `key`; ela não faz parte da URL da API.
+
+### Módulos Personalizados (`Host` e `QuickSupport`)
+
+Rotas autenticadas (escopo do tenant ativo):
+
+| Método | Rota | Descrição |
+|---|---|---|
+| `GET` | `/admin/modules` | Lista os módulos personalizados do tenant |
+| `POST` | `/admin/modules` | Cria um novo módulo (`host` ou `quicksupport`) |
+| `PATCH` | `/admin/modules/:id` | Atualiza marca, cores, textos, `password_mode` ou filial |
+| `DELETE` | `/admin/modules/:id` | Remove o módulo e invalida seu cache |
+| `POST` | `/admin/modules/:id/logo` | Faz upload do logo PNG da janela e página `/s/{slug}` |
+| `POST` | `/admin/modules/:id/icon` | Faz upload do ícone PNG (256×256) embutido no `.exe` Host |
+
+Rotas públicas (sem login):
+
+| Método | Rota | Descrição |
+|---|---|---|
+| `GET` | `/api/modules/:slug/meta` | Metadados dinâmicos de marca e servidor |
+| `GET` | `/api/modules/:slug/logo.png` | Logo do módulo |
+| `GET` | `/api/modules/:slug/icon.png` | Ícone do módulo |
+| `GET` | `/api/modules/:slug/download` | Download do `.exe` (compilado/cacheado para `Host`, binário único para `QuickSupport`) |
+| `GET` | `/api/modules/:slug/install.ps1` | Script PowerShell para instalação silenciosa de módulos `Host` |
+| `POST` | `/api/modules/:slug/checkin` | Check-in de sessões `QuickSupport` com verificação de presença no `hbbs` e senha efêmera (modo `tenant`) |
+
+O módulo **QuickSupport** segue o modelo de **binário único imutável** (`/generated/quicksupport-base.exe`, com suporte a substituição por binário assinado em `/generated/quicksupport-signed.exe`): o executável identifica o módulo pelo próprio nome de arquivo (incluindo sufixos como ` (1)`), busca marca e configurações via HTTPS e roda o RustDesk oficial sob um Win32 Job Object (`KILL_ON_JOB_CLOSE`), evitando falsos positivos de antivírus e preservando a reputação do hash entre clientes.
 
 ---
 

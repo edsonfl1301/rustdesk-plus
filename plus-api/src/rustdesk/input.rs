@@ -271,6 +271,17 @@ pub fn build_test_delay_echo(t: TestDelay) -> Message {
     }
 }
 
+pub fn build_client_test_delay(time_ms: i64) -> Message {
+    Message {
+        union: Some(message::Union::TestDelay(TestDelay {
+            time: time_ms,
+            from_client: true,
+            last_delay: 0,
+            target_bitrate: 0,
+        })),
+    }
+}
+
 pub fn build_audio_option(disable_audio: bool) -> Message {
     Message {
         union: Some(message::Union::Misc(Misc {
@@ -665,5 +676,32 @@ mod tests {
         let j = file_dir_to_json(&dir);
         assert_eq!(j["entries"][0]["type"], "drive");
         assert_eq!(j["entries"][0]["name"], "C:");
+    }
+
+    #[test]
+    fn test_delay_builders_preserve_direction_flags() {
+        let server_td = TestDelay {
+            time: 1234,
+            from_client: false,
+            last_delay: 42,
+            target_bitrate: 1000,
+        };
+        match build_test_delay_echo(server_td).union {
+            Some(message::Union::TestDelay(t)) => {
+                assert!(!t.from_client);
+                assert_eq!(t.time, 1234);
+                assert_eq!(t.last_delay, 42);
+                assert_eq!(t.target_bitrate, 1000);
+            }
+            _ => panic!("expected TestDelay echo"),
+        }
+
+        match build_client_test_delay(5678).union {
+            Some(message::Union::TestDelay(t)) => {
+                assert!(t.from_client);
+                assert_eq!(t.time, 5678);
+            }
+            _ => panic!("expected client TestDelay"),
+        }
     }
 }

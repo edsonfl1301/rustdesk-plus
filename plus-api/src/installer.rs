@@ -91,11 +91,21 @@ pub fn build(
 
     for file in ["go.mod", "main.go"] {
         copy_file(source_root.join("agent").join(file), agent_dir.join(file))?;
-        copy_file(
-            source_root.join("installer").join(file),
-            installer_dir.join(file),
-        )?;
     }
+    for entry in fs::read_dir(source_root.join("installer"))? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "go.mod" || name_str == "go.sum" || name_str.ends_with(".go") {
+            copy_file(&path, installer_dir.join(name))?;
+        }
+    }
+    // Empty placeholder so `//go:embed logo.png` compiles in legacy installer builds.
+    fs::write(installer_dir.join("logo.png"), [])?;
 
     let agent_exe = installer_dir.join("rustdesk-agent.exe");
     if agent_on {
