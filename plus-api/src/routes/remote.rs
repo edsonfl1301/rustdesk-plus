@@ -44,6 +44,7 @@ const TICKET_TTL: Duration = Duration::from_secs(30);
 const AUTH_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const PEER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 pub const PKT_VIDEO: u8 = 0x01;
 pub const PKT_CURSOR_DATA: u8 = 0x02;
@@ -453,8 +454,19 @@ async fn wait_for_auth_or_peer_accept(
     pending: &mut Option<PendingLoginSession>,
 ) -> AuthWaitResult {
     let fut = async {
+        let mut peer_ping = interval(PEER_KEEPALIVE_INTERVAL);
+        peer_ping.tick().await;
+        let wait_started = Instant::now();
         loop {
             tokio::select! {
+                _ = peer_ping.tick() => {
+                    if let Some(p) = pending.as_mut() {
+                        let td = input::build_client_test_delay(
+                            wait_started.elapsed().as_millis() as i64,
+                        );
+                        let _ = p.stream.send_proto(&td).await;
+                    }
+                }
                 ws_res = socket.recv() => {
                     match ws_res {
                         Some(Ok(WsMessage::Text(text))) => {
@@ -518,6 +530,12 @@ async fn wait_for_auth_or_peer_accept(
                                         r
                                     };
                                     return AuthWaitResult::Rejected(reason);
+                                }
+                            }
+                            Some(message::Union::TestDelay(t)) if !t.from_client => {
+                                if let Some(p) = pending.as_mut() {
+                                    let echo = input::build_test_delay_echo(t);
+                                    let _ = p.stream.send_proto(&echo).await;
                                 }
                             }
                             _ => {}
@@ -614,8 +632,12 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
 
     let mut keepalive = interval(WS_KEEPALIVE_INTERVAL);
     keepalive.tick().await;
+    let mut peer_keepalive = interval(PEER_KEEPALIVE_INTERVAL);
+    peer_keepalive.tick().await;
+    let session_started = Instant::now();
     let mut last_activity = Instant::now();
     let mut audio_enabled = false;
+    let mut close_reason = "unknown";
     let mut ft_ctx = FileTransferCtx {
         hbbs_addr: &hbbs_addr,
         hbbr_addr: &hbbr_addr,
@@ -634,16 +656,37 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                         &mut socket,
                         json!({ "type": "status", "state": "closed", "message": "Sessão encerrada por inatividade." }),
                     ).await;
+                    close_reason = "idle_timeout";
                     break;
                 }
                 if socket.send(WsMessage::Ping(Vec::new())).await.is_err() {
+                    close_reason = "ws_ping_error";
                     break;
+                }
+            }
+            _ = peer_keepalive.tick() => {
+                let elapsed_ms = session_started.elapsed().as_millis() as i64;
+                let td = input::build_client_test_delay(elapsed_ms);
+                if let Err(e) = session.send_message(&td).await {
+                    tracing::warn!("peer keepalive send failed: {e:#}");
+                    close_reason = "peer_keepalive_error";
+                    let _ = send_json(
+                        &mut socket,
+                        json!({ "type": "status", "state": "closed", "message": "Conexão encerrada pelo host remoto." }),
+                    ).await;
+                    break;
+                }
+                if let Some(ft) = ft_ctx.session.as_mut() {
+                    if ft.send_message(&td).await.is_err() {
+                        ft_ctx.session = None;
+                    }
                 }
             }
             peer_res = session.next_message() => {
                 match peer_res {
                     Ok(Some(msg)) => {
                         if !handle_peer_message(&mut socket, &mut session, msg, audio_enabled).await {
+                            close_reason = "peer_close_reason_or_ws_send_error";
                             break;
                         }
                     }
@@ -652,6 +695,7 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                             &mut socket,
                             json!({ "type": "status", "state": "closed", "message": "Conexão encerrada pelo host remoto." }),
                         ).await;
+                        close_reason = "peer_eof";
                         break;
                     }
                     Err(e) => {
@@ -662,12 +706,14 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                                 &mut socket,
                                 json!({ "type": "status", "state": "closed", "message": "Conexão encerrada pelo host remoto." }),
                             ).await;
+                            close_reason = "peer_eof_mid_frame";
                         } else {
                             tracing::warn!("peer stream error: {e:#}");
                             let _ = send_json(
                                 &mut socket,
                                 json!({ "type": "status", "state": "error", "message": msg }),
                             ).await;
+                            close_reason = "peer_stream_error";
                         }
                         break;
                     }
@@ -706,6 +752,7 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                             &mut audio_enabled,
                             &text,
                         ).await {
+                            close_reason = "browser_disconnect_or_peer_send_error";
                             break;
                         }
                     }
@@ -715,11 +762,19 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
                     }
                     Some(Ok(WsMessage::Ping(p))) => {
                         if socket.send(WsMessage::Pong(p)).await.is_err() {
+                            close_reason = "ws_pong_error";
                             break;
                         }
                     }
                     Some(Ok(WsMessage::Pong(_))) => {}
-                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        close_reason = "ws_closed";
+                        break;
+                    }
+                    Some(Err(_)) => {
+                        close_reason = "ws_error";
+                        break;
+                    }
                 }
             }
         }
@@ -730,6 +785,7 @@ async fn handle_remote_ws(mut socket: WebSocket, ticket: RemoteTicket, state: Ap
         target_id = %ticket.target_rustdesk_id,
         tenant = %ticket.tenant_id,
         user = %ticket.user_id,
+        reason = close_reason,
         "web remote session closed"
     );
 }
@@ -945,8 +1001,18 @@ async fn handle_file_message(
     file_session: &mut Option<RustDeskSession>,
     msg: proto::Message,
 ) {
-    let Some(message::Union::FileResponse(fr)) = msg.union else {
-        return;
+    let fr = match msg.union {
+        Some(message::Union::TestDelay(t)) => {
+            if !t.from_client {
+                if let Some(s) = file_session.as_mut() {
+                    let echo = input::build_test_delay_echo(t);
+                    let _ = s.send_message(&echo).await;
+                }
+            }
+            return;
+        }
+        Some(message::Union::FileResponse(fr)) => fr,
+        _ => return,
     };
     match fr.union {
         Some(file_response::Union::Dir(dir)) => {

@@ -344,6 +344,12 @@ impl PendingLoginSession {
                         ));
                     }
                 },
+                Some(message::Union::TestDelay(t)) if !t.from_client => {
+                    let echo = proto::Message {
+                        union: Some(message::Union::TestDelay(t)),
+                    };
+                    let _ = self.stream.send_proto(&echo).await;
+                }
                 _ => continue,
             }
         }
@@ -482,6 +488,12 @@ pub async fn open_relay_and_handshake(
                 if let Some(login_response::Union::Error(e)) = lr.union {
                     bail!("peer rejected connection before login: {e}");
                 }
+            }
+            Some(message::Union::TestDelay(t)) if !t.from_client => {
+                let echo = proto::Message {
+                    union: Some(message::Union::TestDelay(t)),
+                };
+                let _ = relay.send_proto(&echo).await;
             }
             _ => continue,
         }
